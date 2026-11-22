@@ -1549,7 +1549,7 @@ void setupWiFi() {
 
   if (forceConfigMode) {
     Serial.println("=== GPIO45 LOW: FORCED CONFIGURATION MODE ===");
-    Serial.println("=== ALTERNATOR DISABLED FOR SAFETY - Use GPIO46 LOW for emergency operation ===");
+    Serial.println("=== ALTERNATOR DISABLED FOR SAFETY - for emergency operation: disconnect Cable 4 pin 11, connect pin 12 to pin 16, restart ===");
     loadAPCredentials(true);  // Force defaults for password recovery
     accessRecoveryClear();    // same physical-access rule for the settings password (Setup > System)
     setupAccessPoint();
@@ -2688,7 +2688,7 @@ void setupWiFiConfigServer() {
   configServerInitialized = true;
   Serial.println("\n=== SETTING UP WIFI CONFIG SERVER ===");
   Serial.println("=== IMPORTANT: Alternator is DISABLED in CONFIG mode ===");
-  Serial.println("=== For emergency operation: Power down, hold GPIO46 LOW, power up ===");
+  Serial.println("=== For emergency operation: power down, disconnect Cable 4 pin 11, connect pin 12 to pin 16, power up ===");
   Serial.println("=== This enters AP mode with full alternator functionality ===\n");
 
   server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest *request) {

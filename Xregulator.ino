@@ -16,7 +16,7 @@
 
 // Must be strict semver ^\d+\.\d+\.\d+$ — no suffixes, no leading v. Compared as an integer
 // major*10000 + minor*100 + patch, so the ceiling is 999.99.99 (minor/patch cannot exceed 99).
-const char *FIRMWARE_VERSION = "0.0.11";
+const char *FIRMWARE_VERSION = "0.0.12";
 
 // Stable proxy domain in front of the Supabase "ota" bucket, so hosting can move without a re-flash.
 // Download uses setInsecure; integrity is the on-device RSA-4096 signature check (performOTAUpdate).
@@ -6162,7 +6162,7 @@ const char WIFI_CONFIG_HTML[] PROGMEM =
   "<div class=\"option option-secondary\">"
   "<span class=\"opt-badge badge-secondary\">Non-Preferred</span>"
   "<span class=\"opt-title\">Use the regulator as a Hotspot (Access Point)</span>"
-  "<span class=\"opt-note\">You may use the regulator as a Hotspot (aka Access Point). The regulator controller will broadcast its own WiFi network which you can connect to from any device (phone, ipad, laptop, etc.).  Mostly the same functionality will exist at alternator.local, but with no internet, you won't be able to use weather mode, get software updates, see Community features, etc.  To enter this mode on a reboot, connect pin 12 in RJ3 (the rightmost ethernet connector, Blue wire) to Ground.  For permanent Access Point mode, leave this hardwired.</span>"
+  "<span class=\"opt-note\">You may use the regulator as a Hotspot (aka Access Point). The regulator controller will broadcast its own WiFi network which you can connect to from any device (phone, ipad, laptop, etc.).  Mostly the same functionality will exist at alternator.local, but with no internet, you won't be able to use weather mode, get software updates, see Community features, etc.  To enter this mode, connect Cable 4 pin 12 (Blue) to pin 16, then restart. For permanent Access Point mode, leave it connected.</span>"
   "<label>New Alt. Reg. Hotspot Name (SSID):</label>"
   "<input type=\"text\" name=\"hotspot_ssid\" placeholder=\"Leave blank to keep the current name\">"
   "<label>New Alt. Reg. Hotspot Password:</label>"
@@ -6175,7 +6175,7 @@ const char WIFI_CONFIG_HTML[] PROGMEM =
   "</div>"
 
   "<div class=\"info-box\">"
-  "To return to this Wifi Configuration page at any time, connect the WifiReset wire (pin 11, RJ3, Green/White) to Ground during a restart."
+  "To return to this Wifi Configuration page at any time, connect the WifiReset wire (Cable 4 pin 11, Green/White) to pin 16 during a restart."
   "</div>"
 
   "<button type=\"submit\" id=\"sv\">Save Configuration</button>"

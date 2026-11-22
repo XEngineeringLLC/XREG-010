@@ -7827,7 +7827,7 @@ function displayAvailableVersions() {
 
 function confirmUpdate(form, version) {
     if (g_regDemo) { xAlert(REG_DEMO_TEXT); return; }
-    xConfirm(`ALTERNATOR WILL BE AUTOMATICALLY DISABLED FOR SAFETY\n\nUpdate process takes 2-3 minutes. Do not interfere with auto-reboots. When finished, the web interface will be accessible in the usual way, but you must HARD-REFRESH your browser (Cmd+Shift+R on Mac, Ctrl+Shift+R on Windows/Linux) to load the new web files — otherwise your browser will keep showing the old cached UI. The Software Update sub-tab in Cloud Features will then confirm the new version.\n\nIf process fails, you may try again with better internet. If the whole thing bricks, you may always start fresh with the factory golden image (connect FactoryReset wire, pin 9 in RJ3, Orange/White to GND), which will never force updates.\n\nWhether the update completes or fails, Alternator Enable returns to the setting it had before the update.`).then(confirmed => {
+    xConfirm(`ALTERNATOR WILL BE AUTOMATICALLY DISABLED FOR SAFETY\n\nUpdate process takes 2-3 minutes. Do not interfere with auto-reboots. When finished, the web interface will be accessible in the usual way, but you must HARD-REFRESH your browser (Cmd+Shift+R on Mac, Ctrl+Shift+R on Windows/Linux) to load the new web files — otherwise your browser will keep showing the old cached UI. The Software Update sub-tab in Cloud Features will then confirm the new version.\n\nIf process fails, you may try again with better internet. If the whole thing bricks, you may always start fresh with the factory golden image (connect the FactoryReset wire, Cable 4 pin 9, Orange/White, to pin 16 and restart), which will never force updates.\n\nWhether the update completes or fails, Alternator Enable returns to the setting it had before the update.`).then(confirmed => {
         if (!confirmed) return;
         // UpdateToVersion is arm-gated in firmware (a replayed URL must never reboot the device); the
         // OK click is the acknowledgment, so arm just-in-time. The RAM-only arm dies at the update reboot.
@@ -17643,7 +17643,7 @@ async function passwordSet() {
         pwRemember(a);
         renderAccessCard();
         xAlert(changing ? 'The settings password was changed. Other phones and browsers will ask for the new one at their next unlock.'
-            : 'The settings password is on. Unlock Controls now asks for it. If it is ever lost, ground pin 11 at boot: that clears it and opens the WiFi setup page on the regulator\'s own hotspot, under the hotspot\'s default name and password.', 'Settings password');
+            : 'The settings password is on. Unlock Controls now asks for it. If it is ever lost, connect Cable 4 pin 11 to pin 16 at boot: that clears it and opens the WiFi setup page on the regulator\'s hotspot, under the hotspot\'s default name and password.', 'Settings password');
     } else if (j && j.err === 'password') {
         pwForget();
         xAlert('The current password was not accepted. Nothing was changed.', 'Settings password');
