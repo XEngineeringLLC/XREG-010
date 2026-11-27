@@ -16,7 +16,7 @@
 
 // Must be strict semver ^\d+\.\d+\.\d+$ — no suffixes, no leading v. Compared as an integer
 // major*10000 + minor*100 + patch, so the ceiling is 999.99.99 (minor/patch cannot exceed 99).
-const char *FIRMWARE_VERSION = "0.0.12";
+const char *FIRMWARE_VERSION = "0.0.13";
 
 // Stable proxy domain in front of the Supabase "ota" bucket, so hosting can move without a re-flash.
 // Download uses setInsecure; integrity is the on-device RSA-4096 signature check (performOTAUpdate).
@@ -849,7 +849,12 @@ BMP388_DEV bmp388;
 String esp32_ap_ssid = "ALTERNATOR_WIFI";  // Default SSID
 // WiFi connection timeout when trying to avoid Access Point Mode (and connect to ship's wifi on reboot)
 const unsigned long WIFI_TIMEOUT = 20000;  // 20 seconds
-String esp32_ap_password = "alternator123";  // Default ESP32 AP password
+// UK PSTI (SI 2023/1007 Sch. 1 para 1): the universal password is allowed only in the factory default state, so it
+// lives only while apPwPending and every client interface refuses changes until the owner picks their own.
+const char AP_PASS_FACTORY[] = "alternator123";
+String esp32_ap_password = AP_PASS_FACTORY;
+bool apPwPending = true;   // hotspot still on AP_PASS_FACTORY: set by loadAPCredentials(), cleared by apPasswordStore()
+volatile uint32_t apRestartAtMs = 0;   // /setApPassword on the hotspot: loop() applies the new password at this millis(), 0 = none
 // Reconnect engine state (checkWiFiConnection(), every loop). No backoff or give-up: cheap presence scans until the
 // network returns (a hotspot can appear at any moment).
 enum : uint8_t { WIFI_RECON_IDLE = 0,
@@ -4824,6 +4829,7 @@ String defaultApSsid();
 void mdnsPublishIdentity();
 // Access control + multi-regulator (3_functions.ino unless noted)
 bool settingsArmActive(AsyncWebServerRequest *request);   // 5_functions.ino
+bool settingsArmHeld(AsyncWebServerRequest *request);     // 5_functions.ino: the arm without the hotspot-password gate
 bool gxFlagged(AsyncWebServerRequest *request);
 void gxDevicesHandle(AsyncWebServerRequest *request);   // POST /gxDevices, 4_functions.ino
 void gxDevicesForget();                                 // 3_functions.ino, at a demo switch
@@ -6099,6 +6105,7 @@ void setupWiFi();
 void enterLowPowerStandby();
 bool connectToWiFi(const char *ssid, const char *password, unsigned long timeout);
 void setupAccessPoint();
+void apRestartWithNewPassword();
 void setupWiFiConfigServer();
 void dnsHandleRequest();
 void HandleNMEA2000Msg(const tN2kMsg &N2kMsg);
@@ -6142,6 +6149,10 @@ const char WIFI_CONFIG_HTML[] PROGMEM =
 
   "<form action=\"/wifi\" method=\"POST\">"
 
+  // sendWifiConfigPortal() fills both markers: the required box while the hotspot is on the setup password, else the
+  // optional change fields inside the hotspot box.
+  "<!--APPW_REQ-->"
+
   // Preferred option: client mode credentials live inside the teal-accented box
   "<div class=\"option option-preferred\">"
   "<span class=\"opt-badge badge-preferred\">Preferred</span>"
@@ -6165,13 +6176,12 @@ const char WIFI_CONFIG_HTML[] PROGMEM =
   "<span class=\"opt-note\">You may use the regulator as a Hotspot (aka Access Point). The regulator controller will broadcast its own WiFi network which you can connect to from any device (phone, ipad, laptop, etc.).  Mostly the same functionality will exist at alternator.local, but with no internet, you won't be able to use weather mode, get software updates, see Community features, etc.  To enter this mode, connect Cable 4 pin 12 (Blue) to pin 16, then restart. For permanent Access Point mode, leave it connected.</span>"
   "<label>New Alt. Reg. Hotspot Name (SSID):</label>"
   "<input type=\"text\" name=\"hotspot_ssid\" placeholder=\"Leave blank to keep the current name\">"
-  "<label>New Alt. Reg. Hotspot Password:</label>"
-  "<input type=\"password\" name=\"ap_password\" placeholder=\"Leave blank to keep the current password\">"
+  "<!--APPW_OPT-->"
   "<label style=\"display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer\">"
   "<input type=\"checkbox\" name=\"reset_ap\" style=\"width:auto;margin:0\">"
-  "Reset hotspot to defaults"
+  "Reset hotspot name to default"
   "</label>"
-  "<span class=\"opt-note\">Leave the two fields above blank and check this box to return the hotspot to its defaults: ALTERNATOR_WIFI-&lt;unit id&gt; and password alternator123.</span>"
+  "<span class=\"opt-note\">Leave the name field blank and check this box to return the hotspot name to ALTERNATOR_WIFI-&lt;unit id&gt;. Your hotspot password stays as it is.</span>"
   "</div>"
 
   "<div class=\"info-box\">"
@@ -6191,11 +6201,13 @@ const char WIFI_CONFIG_HTML[] PROGMEM =
   // countdown covers a fetch rejection when the AP drops first, and the backstop timer below covers a socket that goes quiet.
   "<script>"
   "(function(){var f=document.forms[0],b=document.getElementById('sv'),s=document.getElementById('st'),done=0,tm;"
-  "function cd(pre){if(done)return;done=1;var n=25;(function t(){s.textContent=n>0?(pre+'Restarting - '+n+'s'):'Restart complete. Reconnect your device to your chosen network, then open alternator.local in a browser.';"
+  "function cd(pre){if(done)return;done=1;var n=25;(function t(){s.textContent=n>0?(pre+'Restarting - '+n+'s'):'Restart complete. Reconnect your device to your chosen network, then open alternator.local in a browser. On the regulator hotspot, use your new hotspot password.';"
   "if(n-->0)setTimeout(t,1000)})()}"
   "function bad(m){if(done)return;done=1;s.style.color='#a00';s.textContent=m;b.style.display='';b.disabled=false}"
   // Save is pressable again only after bad(); re-arm for this attempt and kill the last attempt's backstop.
-  "f.addEventListener('submit',function(e){e.preventDefault();done=0;clearTimeout(tm);b.disabled=true;b.style.display='none';"
+  "f.addEventListener('submit',function(e){e.preventDefault();var p1=f.elements.ap_password,p2=f.elements.ap_password2;"
+  "if(p1&&p1.value&&(!p2||p1.value!==p2.value)){s.style.display='block';s.style.color='#a00';s.textContent='The two hotspot passwords do not match. Nothing was saved.';return}"
+  "done=0;clearTimeout(tm);b.disabled=true;b.style.display='none';"
   "s.style.display='block';s.style.color='';s.textContent='Saving...';"
   "var q=new URLSearchParams(new FormData(f));"
   // Backstop: fetch() has no default timeout, so a POST that neither answers nor errors leaves
@@ -6210,6 +6222,24 @@ const char WIFI_CONFIG_HTML[] PROGMEM =
   "</script>"
 
   "</body></html>";
+
+const char WIFI_CONFIG_APPW_REQ[] PROGMEM =
+  "<div class=\"option option-preferred\">"
+  "<span class=\"opt-badge badge-preferred\">Required</span>"
+  "<span class=\"opt-title\">Choose your hotspot password</span>"
+  "<span class=\"opt-desc\">The setup password alternator123 works only until you save your own. From then on, join this regulator's hotspot with your password. Use 8 to 63 characters.</span>"
+  "<label>New Hotspot Password:</label>"
+  "<input type=\"password\" name=\"ap_password\" required minlength=\"8\" maxlength=\"63\" autocomplete=\"new-password\">"
+  "<label>Type It Again:</label>"
+  "<input type=\"password\" name=\"ap_password2\" required minlength=\"8\" maxlength=\"63\" autocomplete=\"new-password\">"
+  "<span class=\"opt-note\">Lost it? Connect the WifiReset wire (Cable 4 pin 11, Green/White) to pin 16 during a restart. The hotspot goes back to the setup password, this page asks for a new one, and charging stays off until you remove the wire and restart.</span>"
+  "</div>";
+
+const char WIFI_CONFIG_APPW_OPT[] PROGMEM =
+  "<label>New Alt. Reg. Hotspot Password:</label>"
+  "<input type=\"password\" name=\"ap_password\" minlength=\"8\" maxlength=\"63\" placeholder=\"Leave blank to keep the current password\" autocomplete=\"new-password\">"
+  "<label>Type It Again:</label>"
+  "<input type=\"password\" name=\"ap_password2\" maxlength=\"63\" placeholder=\"Only when changing it\" autocomplete=\"new-password\">";
 
 // mbedTLS allocator routed to PSRAM: this core's CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC forces the two ~16KB TLS record buffers into
 // internal RAM, which fragments until a handshake fails with MBEDTLS_ERR_SSL_ALLOC_FAILED (-0x7F00, a bogus "connection failed").
@@ -6786,6 +6816,10 @@ void loop() {
   checkOtaWedge();     // retire a stuck otaInProgress before anything below honors it
   ensureCore0Tasks();  // bring TempTask / httpsTask back after an OTA attempt; retry + alarm if they can't
   improvSerialPoll();  // USB installer handshake (4_functions.ino); returns at once when nothing is buffered
+  if (apRestartAtMs && (int32_t)(millis() - apRestartAtMs) >= 0) {
+    apRestartAtMs = 0;
+    apRestartWithNewPassword();
+  }
 
   // Deferred reboot (rebootRequestWhy says who asked) — wait 2s so the HTTP 200 reaches the caller
   if (importRebootDeadlineMs && !rebootRequested && (int32_t)(millis() - importRebootDeadlineMs) >= 0) {

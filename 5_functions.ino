@@ -6960,6 +6960,12 @@ void ensurePreferredBootPartition() {
 // Settings arm gate for every mutating endpoint. Nothing expires it: only an explicit lock or a reboot clears it.
 // With the settings password on, the arm belongs to /armSettings token holders, so the request itself is checked.
 bool settingsArmActive(AsyncWebServerRequest *request) {
+  if (apPwPending) return false;   // forced change: nothing is unlocked until the owner picks a hotspot password
+  return settingsArmHeld(request);
+}
+// The arm itself, ignoring the forced hotspot-password change. Only a software update and its result poll use it bare:
+// an update never waits for the owner's hotspot password, and keeps the same unlock (and settings password) as always.
+bool settingsArmHeld(AsyncWebServerRequest *request) {
   // A Victron GX request (gx=1) is never lent a phone's unlock.
   if (request && gxFlagged(request)) return false;
   if (!settingsArmed) return false;

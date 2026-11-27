@@ -1495,10 +1495,49 @@ const char *jsonNum1(char *buf, size_t n, float v) {
   else snprintf(buf, n, "%.1f", v);
   return buf;
 }
+// WPA2 takes 8-63 characters (64 must be hex, and the radio refuses anything else); the published factory password
+// is never the owner's.
+bool apPasswordAcceptable(const char *pw) {
+  size_t n = pw ? strlen(pw) : 0;
+  return n >= 8 && n <= 63 && strcmp(pw, AP_PASS_FACTORY) != 0;
+}
+
+bool apPasswordStore(const char *pw) {
+  if (!apPasswordAcceptable(pw) || !settingWrite(NK_appass, pw)) return false;
+  esp32_ap_password = pw;
+  apPwPending = false;
+  return true;
+}
+
+// Shown as-is by the GX screen (/Settings/Result) and the web app, so it says where to go.
+static const char AP_SETUP_REFUSAL[] =
+  "Set the regulator's hotspot password first, in the XREG-010 app or at alternator.local. Until then it accepts no changes.";
+
+// While apPwPending, what the full interface still serves: reads, the forced step itself, /armSettings (it refuses arm=1
+// on its own unless the arm is for a software update, and reports apset) and the GX's live device posts. /get gates
+// itself after its safety OFF and silence, and lets UpdateToVersion through. /configPush?ack stays open: it only
+// dismisses the "settings applied" notice, which otherwise comes back on every CSV2 frame.
+static bool apSetupAllows(AsyncWebServerRequest *request) {
+  const String &u = request->url();
+  if ((HTTP_GET | HTTP_HEAD | HTTP_OPTIONS) & request->method())
+    return u != "/recommissionAck";   // the one unarmed GET that writes a setting-like flag (a nag's silence) to NVS
+  return u == "/setApPassword" || u == "/armSettings" || u == "/gxDevices";
+}
+
+// The new hotspot password reaches a running AP without a reboot, so charging never pauses. Not setupAccessPoint(): its
+// 500 ms settle would stall loop(). Radio off (standby) = nothing to do, the next raise reads esp32_ap_password.
+void apRestartWithNewPassword() {
+  if (!(WiFi.getMode() & WIFI_AP)) return;
+  bool ok = WiFi.softAP(esp32_ap_ssid.c_str(), esp32_ap_password.c_str());
+  queueConsoleMessage(ok ? "Hotspot restarted with the new password: rejoin it with that password"
+                         : "Hotspot restart failed: the new password takes effect at the next restart");
+}
+
 void loadAPCredentials(bool forceDefaults = false) {
   if (forceDefaults) {
     esp32_ap_ssid = defaultApSsid();
-    esp32_ap_password = "alternator123";
+    esp32_ap_password = AP_PASS_FACTORY;
+    apPwPending = true;
     Serial.println("Using default AP credentials for password recovery or first boot");
     return;
   }
@@ -1513,17 +1552,13 @@ void loadAPCredentials(bool forceDefaults = false) {
     esp32_ap_ssid = defaultApSsid();
   }
 
-  if (settingExists(NK_appass)) {
-    esp32_ap_password = settingRead(NK_appass);
-    esp32_ap_password.trim();
-    if (esp32_ap_password.length() == 0) {
-      esp32_ap_password = "alternator123";
-    }
-  } else {
-    esp32_ap_password = "alternator123";
-  }
+  String pw = settingExists(NK_appass) ? settingRead(NK_appass) : String();
+  pw.trim();
+  apPwPending = !apPasswordAcceptable(pw.c_str());   // fielded units may hold none, the factory one, or one the radio refuses
+  esp32_ap_password = apPwPending ? String(AP_PASS_FACTORY) : pw;
 
-  Serial.println("Loaded AP credentials: " + esp32_ap_ssid + " / [" + String(esp32_ap_password.length()) + " chars]");
+  Serial.println("Loaded AP credentials: " + esp32_ap_ssid + " / [" + String(esp32_ap_password.length()) + " chars]"
+                 + (apPwPending ? " - setup password, owner must choose one" : ""));
 }
 
 void setupWiFi() {
@@ -1550,6 +1585,7 @@ void setupWiFi() {
   if (forceConfigMode) {
     Serial.println("=== GPIO45 LOW: FORCED CONFIGURATION MODE ===");
     Serial.println("=== ALTERNATOR DISABLED FOR SAFETY - for emergency operation: disconnect Cable 4 pin 11, connect pin 12 to pin 16, restart ===");
+    settingRemove(NK_appass);   // recovery is the hotspot password's factory reset: a new one is required before anything else
     loadAPCredentials(true);  // Force defaults for password recovery
     accessRecoveryClear();    // same physical-access rule for the settings password (Setup > System)
     setupAccessPoint();
@@ -2668,12 +2704,20 @@ void setupAccessPoint() {
     Serial.println("=== ACCESS POINT FAILED TO START ===");
     Serial.println("This is a critical error!");
     Serial.println("Trying with default settings as fallback...");
-    WiFi.softAP(defaultApSsid().c_str(), "alternator123");
+    // The factory password comes back only with the forced-change gate on (apPwPending).
+    if (!apPasswordAcceptable(esp32_ap_password.c_str())) {
+      esp32_ap_password = AP_PASS_FACTORY;
+      apPwPending = true;
+    }
+    WiFi.softAP(defaultApSsid().c_str(), esp32_ap_password.c_str());
   }
 }
 
 static void sendWifiConfigPortal(AsyncWebServerRequest *request) {
-  AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", WIFI_CONFIG_HTML);
+  String page(WIFI_CONFIG_HTML);
+  page.replace("<!--APPW_REQ-->", apPwPending ? WIFI_CONFIG_APPW_REQ : "");
+  page.replace("<!--APPW_OPT-->", apPwPending ? "" : WIFI_CONFIG_APPW_OPT);
+  AsyncWebServerResponse *response = request->beginResponse(200, "text/html", page);
   response->addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   response->addHeader("Pragma", "no-cache");
   response->addHeader("Expires", "0");
@@ -2727,7 +2771,8 @@ void setupWiFiConfigServer() {
 
     char ssid[33] = "";
     char password[65] = "";
-    char ap_password[65] = "";
+    char ap_password[66] = "";    // one past WPA2's 63, so an over-long entry is refused, never silently cut to a password nobody typed
+    char ap_password2[66] = "";
     char hotspot_ssid[33] = "";
 
     auto copyParamTrim = [](AsyncWebServerRequest *req, const char *name, char *dst, size_t dstSize) -> bool {
@@ -2751,41 +2796,54 @@ void setupWiFiConfigServer() {
     };
 
     copyParamTrim(request, "ap_password", ap_password, sizeof(ap_password));
+    copyParamTrim(request, "ap_password2", ap_password2, sizeof(ap_password2));
     copyParamTrim(request, "hotspot_ssid", hotspot_ssid, sizeof(hotspot_ssid));
     copyParamTrim(request, "ssid", ssid, sizeof(ssid));
     copyParamTrim(request, "password", password, sizeof(password));
 
-    if (ap_password[0] != '\0' && strlen(ap_password) < 8) {
-      static const char ERR[] PROGMEM =
-        "<!DOCTYPE html><html><head><title>Configuration Error</title></head><body>"
-        "<h1>Configuration Error</h1>"
-        "<p><strong>Hotspot password must be at least 8 characters, or left blank to keep the current one.</strong></p>"
-        "<p><a href='javascript:history.back()'>Go Back and Try Again</a></p>"
-        "</body></html>";
-      request->send_P(400, "text/html", ERR);
+    // The page shows the reason (it strips the tags), so each refusal says what to change.
+    auto refuse = [request](const char *why) {
+      String page = "<!DOCTYPE html><html><head><title>Configuration Error</title></head><body><h1>Configuration Error</h1><p><strong>";
+      page += why;
+      page += "</strong></p><p><a href='javascript:history.back()'>Go Back and Try Again</a></p></body></html>";
+      request->send(400, "text/html", page);
+    };
+    if (apPwPending && ap_password[0] == '\0') {
+      refuse("Choose a hotspot password of 8 to 63 characters first. The setup password works only until you save your own. Nothing was saved.");
       return;
+    }
+    if (ap_password[0] != '\0') {
+      if (strlen(ap_password) < 8 || strlen(ap_password) > 63) {
+        refuse("The hotspot password must be 8 to 63 characters. Nothing was saved.");
+        return;
+      }
+      if (strcmp(ap_password, AP_PASS_FACTORY) == 0) {
+        refuse("The setup password cannot be your own hotspot password. Choose a different one. Nothing was saved.");
+        return;
+      }
+      if (request->hasParam("ap_password2", true) && strcmp(ap_password, ap_password2) != 0) {
+        refuse("The two hotspot passwords do not match. Nothing was saved.");
+        return;
+      }
     }
 
     Serial.println("=== SAVING CONFIGURATION ===");
     Serial.printf("SSID: '%s' (length: %u)\n", ssid, (unsigned)strlen(ssid));
-    Serial.printf("Password: '%s' (length: %u)\n", password, (unsigned)strlen(password));
+    Serial.printf("Password: [%u chars]\n", (unsigned)strlen(password));
 
     // Credentials persist in NVS (settings namespace) — no LittleFS dependency here
     static const char STORAGE_ERR[] = "Storage error - cannot save configuration";
 
     // Blank hotspot field = keep the stored value: the form never pre-fills these, so writing the default on blank reset a
-    // custom name/password on every save. reset_ap returns each blank field to its default (absent key = default at load).
+    // custom name/password on every save. reset_ap returns a blank NAME to its default (absent key = default at load), never
+    // the password: putting the factory one back would undo the owner's choice.
     bool resetAp = request->hasParam("reset_ap", true);
     if (ap_password[0] != '\0') {
-      if (!settingWrite(NK_appass, ap_password)) {
+      if (!apPasswordStore(ap_password)) {
         Serial.println("CRITICAL: NVS write failed");
         request->send(500, "text/plain", STORAGE_ERR);
         return;
       }
-      esp32_ap_password = ap_password;
-    } else if (resetAp) {
-      settingRemove(NK_appass);
-      esp32_ap_password = "alternator123";
     }
 
     if (hotspot_ssid[0] != '\0') {
@@ -2823,7 +2881,7 @@ void setupWiFiConfigServer() {
     }
 
     Serial.printf("Verification - SSID: '%s'\n", cached_wifi_ssid);
-    Serial.printf("Verification - Password: '%s'\n", cached_wifi_pass);
+    Serial.printf("Verification - Password: [%u chars]\n", (unsigned)strlen(cached_wifi_pass));
 
     request->send(200, "text/plain", ssid[0] != '\0'
                                        ? "Configuration saved! Device will restart in 2 seconds."
@@ -3872,6 +3930,18 @@ void setupServer() {
   // Route objects (~130 handlers, their URI Strings and list nodes, ~22 KB) are permanent and only touched by
   // async_tcp, so they go to PSRAM. Opened after the web FS mount, closed before the listener starts.
   PsramPlace::mallocWindow(true);
+
+  // Forced change (UK PSTI): while the hotspot is on the setup password, choosing a new one is the only change any client
+  // may make, besides a software update (GET /get?UpdateToVersion, see apSetupAllows). The alternator keeps regulating on
+  // its stored settings meanwhile. Arm-gated routes refuse through settingsArmActive() as well, and upload bodies (which
+  // run before any middleware) check it themselves.
+  server.addMiddleware([](AsyncWebServerRequest *request, ArMiddlewareNext next) {
+    if (!apPwPending || apSetupAllows(request)) {
+      next();
+      return;
+    }
+    request->send(403, "text/plain", AP_SETUP_REFUSAL);
+  });
 
   server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request) {  // just get rid of annoying chrome Console error messages
     static const uint8_t blank[] = { 0 };
@@ -5825,9 +5895,18 @@ void setupServer() {
       return;
     }
 
+    // Forced change: only the safety writes above run before the owner picks a hotspot password, and a software update,
+    // which is never held back by it. The update keeps its usual unlock (settingsArmHeld) and nothing else in it applies.
+    const bool updateWhilePending = apPwPending && request->hasParam("UpdateToVersion") && !gxFlagged(request);
+    if (apPwPending && !updateWhilePending) {
+      logClientWrite(request, "WRITE REJECTED: hotspot password not chosen yet");
+      request->send(403, "text/plain", AP_SETUP_REFUSAL);
+      return;
+    }
+
     // A Victron GX write (gx=1) skips Unlock Controls, password or not, and never reads or changes the phones' unlock.
     const bool fromGx = gxFlagged(request);
-    if (!fromGx && !settingsArmActive(request)) {
+    if (!fromGx && !(updateWhilePending ? settingsArmHeld(request) : settingsArmActive(request))) {
       // Console line so a rejected write is visible — a stale/replayed URL lands here silently.
       queueConsoleMessage("Settings write REJECTED: not armed (press Unlock Controls first)");
       request->send(403, "text/plain", "Settings not armed");
@@ -5876,7 +5955,8 @@ void setupServer() {
     }
 
     // Arm-gated like every other mutation — a stale/replayed update URL must never reboot the
-    // device. The dashboard's two update flows arm just-in-time on the user's confirm click.
+    // device. The dashboard's two update flows arm just-in-time on the user's confirm click, with
+    // update=1 so the arm is granted on the setup hotspot password too.
     if (request->hasParam("UpdateToVersion")) {
       foundParameter = true;
       String selectedVersionStr = request->getParam("UpdateToVersion")->value();
@@ -5915,6 +5995,10 @@ void setupServer() {
         performOTAUpdateToVersion(selectedVersion);   // a completed install reboots inside, so returning means it failed
         otaRestoreEnable();
         inputMessage = "Update initiated from factory partition";
+        if (updateWhilePending) {   // the rest of this request is a settings write, still refused
+          request->send(200, "text/plain", inputMessage);
+          return;
+        }
 
       } else {
         // Nothing is staged until the regulator itself reaches the update server: the app's own internet test runs on the
@@ -10424,7 +10508,11 @@ void setupServer() {
     int code = 200;
     const char *issued = nullptr;
     uint32_t waitS = 0;
+    bool setupFirst = false;   // arm=1 refused until the owner picks a hotspot password (apset:0 in every reply)
     const bool armInBody = request->hasParam("arm", true);
+    // update=1: the arm is for a software update. While the hotspot is on the setup password it is still granted (settings
+    // password included) but unlocks only UpdateToVersion and its result poll, so the forced change never holds an update.
+    const bool forUpdate = armInBody ? request->hasParam("update", true) : request->hasParam("update");
     // A GX must never arm or lock the phones' shared unlock.
     if (gxFlagged(request)) {
       request->send(400, "application/json", "{\"err\":\"gx\"}");
@@ -10432,9 +10520,13 @@ void setupServer() {
     }
     if (armInBody || request->hasParam("arm")) {
       bool arm = (armInBody ? request->getParam("arm", true) : request->getParam("arm"))->value().toInt() != 0;
-      if (arm && !pwRequired) {
+      if (arm && apPwPending && !forUpdate) {
+        code = 403;
+        setupFirst = true;
+      } else if (arm && !pwRequired) {
         settingsArmed = true;
-        queueConsoleMessage("Settings ARMED: changes accepted until locked or rebooted");
+        queueConsoleMessage(apPwPending ? "Unlocked for a software update only: settings stay locked until the hotspot password is chosen"
+                                        : "Settings ARMED: changes accepted until locked or rebooted");
       } else if (arm) {
         uint32_t now = millis();
         if (pwLockUntilMs && (int32_t)(pwLockUntilMs - now) > 0) {
@@ -10473,15 +10565,17 @@ void setupServer() {
       }
     }
     String out = "{\"armed\":";
-    out += (issued || settingsArmActive(request)) ? "1" : "0";
+    out += (issued || settingsArmActive(request) || (forUpdate && settingsArmHeld(request))) ? "1" : "0";
     out += ",\"pw\":";
     out += pwRequired ? "1" : "0";
+    out += ",\"apset\":";
+    out += apPwPending ? "0" : "1";
     if (issued) {
       out += ",\"tok\":\"";
       out += issued;
       out += '"';
     }
-    if (code == 403) out += ",\"err\":\"password\"";
+    if (code == 403) out += setupFirst ? ",\"err\":\"setup\"" : ",\"err\":\"password\"";
     if (code == 429) {
       out += ",\"err\":\"locked\",\"wait\":";
       out += String(waitS);
@@ -10524,6 +10618,48 @@ void setupServer() {
     String out = "{\"ok\":1,\"pw\":1,\"tok\":\"";
     out += armTokenIssue();   // pwStore retired every token; this client stays unlocked
     out += "\"}";
+    request->send(200, "application/json", out);
+  });
+
+  // The owner's hotspot password. Open while the setup password is live (the forced step: the caller is already on this
+  // unit's hotspot or LAN), arm-gated after. Body only, like /setPassword. On the hotspot the AP takes it from loop() 2 s
+  // later, once this reply is out; the phone then rejoins with it.
+  server.on("/setApPassword", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (refuseMisaddressed(request)) return;
+    if (demoSeal) { demoRefuse(request); return; }   // the demo overlay would drop it at exit
+    if (gxFlagged(request)) {
+      request->send(403, "application/json", "{\"ok\":0,\"err\":\"gx\"}");
+      return;
+    }
+    if (!apPwPending && !settingsArmActive(request)) {
+      request->send(403, "application/json", "{\"ok\":0,\"err\":\"armed\"}");
+      return;
+    }
+    String nw = request->hasParam("new", true) ? request->getParam("new", true)->value() : String();
+    nw.trim();   // as the setup page does, so the hotspot and the stored value agree
+    if (nw.length() < 8 || nw.length() > 63) {
+      request->send(400, "application/json", "{\"ok\":0,\"err\":\"length\"}");
+      return;
+    }
+    if (nw == AP_PASS_FACTORY) {
+      request->send(400, "application/json", "{\"ok\":0,\"err\":\"factory\"}");
+      return;
+    }
+    const bool wasPending = apPwPending;
+    if (!apPasswordStore(nw.c_str())) {
+      request->send(500, "application/json", "{\"ok\":0,\"err\":\"store\"}");
+      return;
+    }
+    const bool onAp = (WiFi.getMode() & WIFI_AP) != 0;
+    if (onAp) apRestartAtMs = (millis() + 2000UL) | 1UL;   // never 0, which means none pending
+    queueConsoleMessageF(wasPending ? "Hotspot password chosen from %s: the setup password no longer works"
+                                    : "Hotspot password changed from %s",
+                         request->client()->remoteIP().toString().c_str());
+    String out = "{\"ok\":1,\"apset\":1,\"restart\":";
+    out += onAp ? "1" : "0";
+    out += ",\"ssid\":";
+    cfgAppendJsonStr(out, esp32_ap_ssid);
+    out += '}';
     request->send(200, "application/json", out);
   });
 
@@ -10948,7 +11084,9 @@ void setupServer() {
   // Result poll for the staged cloud ops (/checkRegistration /registerProfile /updateProfile /deleteAllData):
   // "code" is the op's HTTP status, "body" its exact JSON reply.
   server.on("/cloudOpState", HTTP_GET, [](AsyncWebServerRequest *request) {
-    if (!settingsArmActive(request)) {
+    // Held, not Active: an update started on the setup hotspot password polls its check here. Nothing else can be
+    // staged while that password is live (the other ops are refused), so this shows nothing more.
+    if (!settingsArmHeld(request)) {
       request->send(403, "text/plain", "Settings not armed");
       return;
     }
@@ -11003,6 +11141,8 @@ void setupServer() {
     idBuf += ((WiFi.status() == WL_CONNECTED) ? WiFi.localIP() : WiFi.softAPIP()).toString();
     idBuf += "\",\"pwreq\":";
     idBuf += pwRequired ? "1" : "0";
+    idBuf += ",\"apset\":";   // 0 = hotspot still on the setup password: every change waits for the owner's own
+    idBuf += apPwPending ? "0" : "1";
     idBuf += ",\"paired\":";
     pairListAppendJson(idBuf);
     idBuf += ",\"peers\":";

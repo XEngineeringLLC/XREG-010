@@ -4452,7 +4452,7 @@ function controlUid() {
 // /armSettings handed this client, so buildURL puts it on these and syncWriteUidInputs on the forms.
 const ARM_GATED_PATHS = ['/get', '/armSettings', '/factoryReset', '/huntclear', '/perfUploadFront', '/altUploadFront',
     '/exportConfig', '/importConfig', '/exportRecords', '/importRecords', '/saveVesselInfo', '/checkRegistration', '/cloudOpState', '/registerProfile',
-    '/updateProfile', '/deleteAllData', '/setPassword', '/pair', '/unpair', '/fieldResTest'];
+    '/updateProfile', '/deleteAllData', '/setPassword', '/setApPassword', '/pair', '/unpair', '/fieldResTest'];
 function isArmGatedPath(path) {
     return ARM_GATED_PATHS.indexOf(path.split('?')[0]) !== -1;
 }
@@ -5330,7 +5330,7 @@ async function rediscoverAfterLoss(quiet) {
 // NEHotspotConfiguration (@capgo/capacitor-wifi): iOS shows its own one-time Join/Cancel alert and the join persists.
 // The AP name/password live only in the regulator's NVS (never in telemetry), so the app keeps its own copy.
 const AP_SSID_DEFAULT = 'ALTERNATOR_WIFI';
-const AP_PASS_DEFAULT = 'alternator123';
+const AP_PASS_DEFAULT = 'alternator123';   // the setup password: a new unit's hotspot uses it until the owner picks their own (apPasswordChoose)
 
 function wifiJoinPlugin() {
     const p = IS_CAPACITOR && window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorWifi;
@@ -7831,7 +7831,7 @@ function confirmUpdate(form, version) {
         if (!confirmed) return;
         // UpdateToVersion is arm-gated in firmware (a replayed URL must never reboot the device); the
         // OK click is the acknowledgment, so arm just-in-time. The RAM-only arm dies at the update reboot.
-        armDevice('Starting a firmware update.')
+        armDevice('Starting a firmware update.', true)
             .then(ok => {
                 if (!ok) return;   // password prompt cancelled or refused: nothing starts
                 return startFirmwareUpdate(version);
@@ -8445,7 +8445,7 @@ async function triggerForcedUpdate(versionStr) {
         // UpdateToVersion is arm-gated in firmware; the OK click above is the acknowledgment,
         // so arm just-in-time. The arm window is RAM-only and dies at the update reboot.
         try {
-            if (!(await armDevice('Starting a firmware update.'))) return;
+            if (!(await armDevice('Starting a firmware update.', true))) return;
         } catch (e) {
             xAlert('Could not reach the device to start the update. Check the connection and try again.');
             return;
@@ -12849,7 +12849,7 @@ function onePress(key, fn) {
     'cvsFix', 'frAgain', 'downloadLogs', 'downloadCsv', 'downloadRippleBundle', 'altExportHealthDataset', 'altLogDumpPress',
     'cxCVFitDownload', 'exportConfigDownload', 'shareConfigToLibrary', 'cfgDiffPreview', 'switchRegulator', 'addBoatRegulator',
     'joinRegulatorHotspot', 'altSweepStartPress', 'altLogRecordStart', 'protTestFire', 'altZeroNow', 'altZeroApplyNow',
-    'resetBatteryWear'].forEach(name => {
+    'resetBatteryWear', 'apPasswordChange'].forEach(name => {
     const fn = window[name];
     window[name] = function (...a) {
         return onePress(name + (typeof a[0] === 'string' ? '|' + a[0] : ''), () => fn.apply(this, a));
@@ -17557,7 +17557,9 @@ function pwForget() { try { localStorage.removeItem(pwKey()); } catch (e) { } }
 
 // Arms the connected regulator for this client. Resolves true when armed; false when the user
 // cancelled the password prompt or the unit refused; rejects only when the unit did not answer.
-async function armDevice(reason) {
+// forUpdate: the arm is for a software update (update=1), which a unit still on the setup hotspot password grants
+// without asking for a new one first; it unlocks only the update there.
+async function armDevice(reason, forUpdate) {
     let pw = g_pwRequired ? pwRemembered() : null;
     let note = reason || '';
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -17568,7 +17570,9 @@ async function armDevice(reason) {
             if (!pw) return false;
         }
         // POST: the password rides in the body, never in a URL (same rule as /setPassword).
-        const r = await fetchWithTimeout(buildURL('/armSettings'), { method: 'POST', body: new URLSearchParams(pw ? { arm: '1', pw: pw } : { arm: '1' }) }, 8000);
+        const body = new URLSearchParams(pw ? { arm: '1', pw: pw } : { arm: '1' });
+        if (forUpdate) body.set('update', '1');
+        const r = await fetchWithTimeout(buildURL('/armSettings'), { method: 'POST', body: body }, 8000);
         const j = await r.json().catch(() => null);
         if (!j) throw new Error('HTTP ' + r.status);
         g_pwRequired = !!j.pw;
@@ -17581,6 +17585,10 @@ async function armDevice(reason) {
         if (j.err === 'locked') {
             await xAlert('Too many wrong passwords. This regulator refuses every attempt for the next ' + (j.wait || 60) + ' seconds.', 'Settings password');
             return false;
+        }
+        if (j.err === 'setup') {   // still on the setup hotspot password: the firmware unlocks nothing until the owner picks one
+            if (!(await apSetupRequired())) return false;
+            continue;
         }
         if (j.err === 'password') {
             if (pw) note = 'That password was not accepted.';
@@ -17643,7 +17651,7 @@ async function passwordSet() {
         pwRemember(a);
         renderAccessCard();
         xAlert(changing ? 'The settings password was changed. Other phones and browsers will ask for the new one at their next unlock.'
-            : 'The settings password is on. Unlock Controls now asks for it. If it is ever lost, connect Cable 4 pin 11 to pin 16 at boot: that clears it and opens the WiFi setup page on the regulator\'s hotspot, under the hotspot\'s default name and password.', 'Settings password');
+            : 'The settings password is on. Unlock Controls now asks for it. If it is ever lost, connect Cable 4 pin 11 to pin 16 at boot: that clears it and opens the WiFi setup page on the regulator\'s hotspot, under the default hotspot name and the setup password alternator123. That page then asks for a new hotspot password.', 'Settings password');
     } else if (j && j.err === 'password') {
         pwForget();
         xAlert('The current password was not accepted. Nothing was changed.', 'Settings password');
@@ -17676,6 +17684,106 @@ async function passwordOff() {
     } else {
         xAlert('The regulator did not turn the password off' + (r ? ' (HTTP ' + r.status + ')' : ': no answer') + '.', 'Settings password');
     }
+}
+
+// ── Hotspot password (Setup > System, and forced on first setup) ─────────────────────────
+// A unit still on the setup password (apset:0 from /armSettings or /identify) refuses every change until the owner picks
+// their own (UK connected-device law, PSTI). The alternator keeps charging meanwhile. Later = a banner, not a re-prompt
+// on every 30 s arm poll; Unlock Controls asks again.
+let g_apSetupOpen = null;        // the running prompt's promise, so the poll and an unlock never stack two
+let g_apSetupDeferred = false;
+function apSetupRequired() {
+    if (DEMO_MODE) return Promise.resolve(false);
+    if (!g_apSetupOpen) g_apSetupOpen = apPasswordChoose(true).finally(() => { g_apSetupOpen = null; });
+    return g_apSetupOpen;
+}
+
+// A software update (forced modal, its check, or the install) keeps the screen: the hotspot-password prompt waits for the
+// next arm poll after it, so it never stands between the owner and Update Now.
+function fuHoldsScreen() {
+    const ov = document.getElementById('forced-update-overlay');
+    return Date.now() < forcedUpdateInProgressUntil || !!(ov && ov.style.display !== 'none');
+}
+
+function apSetupBanner(on) {
+    const old = document.getElementById('apsetup-banner');
+    if (!on) {
+        if (old) { old.remove(); document.body.style.paddingBottom = ''; }
+        return;
+    }
+    if (old) return;
+    const banner = document.createElement('div');
+    banner.id = 'apsetup-banner';
+    banner.style.cssText = 'position:fixed;bottom:0;left:0;right:0;background:#8a4b00;color:#fff;padding:10px 14px calc(10px + env(safe-area-inset-bottom));text-align:center;z-index:10000;font-size:14px;line-height:1.45;';
+    banner.innerHTML = 'This regulator still has its setup hotspot password and accepts no changes until you choose your own. Charging carries on. '
+        + '<button type="button" style="margin-left:8px;background:#fff;color:#8a4b00;border:none;border-radius:5px;padding:6px 12px;font-weight:700;cursor:pointer;">Choose Hotspot Password</button>';
+    banner.querySelector('button').onclick = () => { g_apSetupDeferred = false; apSetupRequired(); };
+    document.body.appendChild(banner);
+    document.body.style.paddingBottom = '64px';
+}
+
+// Setup > System > Hotspot Password. On a unit still on the setup password this is the forced step itself.
+async function apPasswordChange() {
+    if (DEMO_MODE) { xAlert('Demo mode: nothing reaches a regulator.', 'Hotspot password'); return; }
+    let j = null;
+    try { const r = await fetchWithTimeout(buildURL('/armSettings'), {}, 8000); j = r.ok ? await r.json() : null; } catch (e) { }
+    if (j && j.apset === 0) { g_apSetupDeferred = false; await apSetupRequired(); return; }
+    if (!(await ensureArmed())) return;
+    await apPasswordChoose(false);
+}
+
+async function apPasswordChoose(forced) {
+    const title = 'Hotspot password';
+    const later = () => { if (forced) { g_apSetupDeferred = true; apSetupBanner(true); } return false; };
+    let a = await xPrompt(forced
+        ? 'Choose a password for this regulator\'s WiFi hotspot. It still has the setup password, alternator123, and accepts no changes until you choose your own. Charging carries on meanwhile.\n\nUse 8 to 63 characters. From now on you join the regulator\'s hotspot with this password.'
+        : 'Choose a new password for this regulator\'s WiFi hotspot, 8 to 63 characters. Phones and tablets join the hotspot with it.',
+        { title: title, okText: 'Continue', cancelText: forced ? 'Later' : 'Cancel', password: true, placeholder: 'New hotspot password' });
+    if (a === null) return later();
+    a = a.trim();   // the firmware trims before storing: the phone must remember exactly what the hotspot uses
+    if (a.length < 8 || a.length > 63) {
+        await xAlert('The hotspot password must be 8 to 63 characters. Nothing was changed.', title);
+        return forced ? apPasswordChoose(true) : false;
+    }
+    if (a === AP_PASS_DEFAULT) {
+        await xAlert('The setup password cannot be your own hotspot password. Choose a different one.', title);
+        return forced ? apPasswordChoose(true) : false;
+    }
+    const b = await xPrompt('Type it once more.', { title: title, okText: 'Save', cancelText: forced ? 'Later' : 'Cancel', password: true });
+    if (b === null) return later();
+    if (b.trim() !== a) {
+        await xAlert('The two entries did not match. Nothing was changed.', title);
+        return forced ? apPasswordChoose(true) : false;
+    }
+    let r = null;
+    try { r = await fetchWithTimeout(buildURL('/setApPassword'), { method: 'POST', body: new URLSearchParams({ new: a }) }, 8000); } catch (e) { }
+    if (r && r.status === 423) return false;   // the fetch wrapper has already said why (regDemoNotice)
+    const j = r ? await r.json().catch(() => null) : null;
+    if (!(j && j.ok)) {
+        const why = !j ? (r ? 'HTTP ' + r.status : 'no answer')
+            : j.err === 'armed' ? 'controls are locked. Press Unlock Controls and try again'
+            : j.err === 'length' ? 'it must be 8 to 63 characters'
+            : j.err === 'factory' ? 'the setup password cannot be your own'
+            : (j.err || 'refused');
+        await xAlert('The regulator did not take the new hotspot password: ' + why + '.', title);
+        return false;
+    }
+    g_apSetupDeferred = false;
+    apSetupBanner(false);
+    try {
+        localStorage.setItem('xregApPass', a);   // the app's Join Regulator WiFi uses this copy
+        if (j.ssid) localStorage.setItem('xregApSsid', j.ssid);
+    } catch (e) { }
+    initRegulatorApUi();
+    const ssid = j.ssid || 'the regulator hotspot';
+    if (j.restart) {
+        await xAlert('Saved. In a few seconds the hotspot restarts with your new password, and this phone or computer drops off it. Join '
+            + ssid + ' again with the new password' + (wifiJoinPlugin() ? '. This app tries that for you.' : ', then reopen 192.168.4.1.'), title);
+        if (wifiJoinPlugin()) setTrackedTimeout(() => joinRegulatorHotspot('regApJoinStatus'), 4000);
+    } else {
+        await xAlert('Saved. When you use the regulator\'s own hotspot (' + ssid + '), join it with this password. If you ever lose it, connect Cable 4 pin 11 to pin 16 during a restart: the hotspot goes back to the setup password and asks for a new one.', title);
+    }
+    return true;
 }
 
 // ── Victron GX (Setup > System) ──────────────────────────────────────────────────────
@@ -17929,6 +18037,7 @@ async function remotePairWrite(other, me, add) {
     };
     const before = await armJson('');
     if (!before) return { ok: false, why: label + ' did not answer at ' + where + '.' };
+    if (before.apset === 0) return { ok: false, why: label + ' still has its setup hotspot password. Open it at ' + where + ' and choose its own hotspot password first.' };
     let tok = '', relock = false;
     if (before.pw) {
         let pw = pwRemembered() || '';
@@ -17966,6 +18075,8 @@ function syncArmState() {   // returns the round trip so a caller that must see 
         .then(j => {
             if (!j) return;
             if (typeof j.pw !== 'undefined') { g_pwRequired = !!j.pw; renderAccessCard(); }
+            if (j.apset === 0 && !g_apSetupDeferred) { if (!fuHoldsScreen()) apSetupRequired(); }
+            else if (j.apset === 1) apSetupBanner(false);
             if (j.armed && !settingsUnlocked) applySettingsUnlockUI();
             else if (!j.armed && settingsUnlocked) applySettingsLockUI();
         })

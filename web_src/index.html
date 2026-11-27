@@ -10036,13 +10036,38 @@
                     &#8505;&#65039;
                     <span class="tooltip-box">Off: anyone on the same network can press Unlock Controls. On: Unlock Controls asks for this password. Live
                       readings stay visible, and turning the alternator off never needs a password. If the password is lost, connect
-                      Cable 4 pin 11 to pin 16 at boot: that clears it and opens the WiFi setup page on the regulator's hotspot.</span>
+                      Cable 4 pin 11 to pin 16 at boot: that clears it, puts the hotspot back on the setup password alternator123, and opens
+                      the WiFi setup page, where you choose a new hotspot password.</span>
                   </span>
                 </div>
                 <div class="form-input" style="display: flex; gap: 8px; flex-wrap: wrap;">
                   <button type="button" class="btn-primary" id="pwSetBtn" onclick="passwordSet()">Set Password</button>
                   <button type="button" class="btn-primary" id="pwChangeBtn" onclick="passwordSet()" style="display: none;">Change Password</button>
                   <button type="button" class="btn-primary" id="pwOffBtn" onclick="passwordOff()" style="display: none;">Turn Off</button>
+                </div>
+              </div>
+            </details>
+
+            <!-- The regulator's own WiFi hotspot password (POST /setApPassword, apPasswordChange). A unit still on the setup
+                 password refuses every change until this is set (apset:0), so the same button is the forced first step. -->
+            <details id="apPwCard" open style="margin-top: 20px;">
+              <summary
+                style="cursor: pointer; font-weight: bold; font-size: 16px; padding: 10px 0; border-bottom: 2px solid var(--accent); margin-bottom: 10px;">
+                Hotspot Password</summary>
+
+              <div class="form-row">
+                <div class="form-label" style="display: flex; align-items: center; justify-content: space-between;">
+                  <span>Regulator Hotspot Password:</span>
+                  <span class="tooltip">
+                    &#8505;&#65039;
+                    <span class="tooltip-box">The password phones and tablets use to join the WiFi network the regulator broadcasts in access-point
+                      mode. A new regulator starts with the setup password alternator123 and accepts no changes until you choose your own.
+                      If you lose it, connect Cable 4 pin 11 to pin 16 during a restart: the hotspot goes back to the setup password
+                      and asks for a new one.</span>
+                  </span>
+                </div>
+                <div class="form-input">
+                  <button type="button" class="btn-primary" onclick="apPasswordChange()">Change Hotspot Password</button>
                 </div>
               </div>
             </details>
@@ -10096,7 +10121,8 @@
                   <span>Hotspot Password:</span>
                   <span class="tooltip">
                     ℹ️
-                    <span class="tooltip-box">The password for that hotspot. Stored on this phone or tablet.</span>
+                    <span class="tooltip-box">The password for that hotspot, stored on this phone or tablet. Choosing a new hotspot password in
+                      this app fills it in for you.</span>
                   </span>
                 </div>
                 <div class="form-input">
