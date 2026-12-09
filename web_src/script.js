@@ -22747,6 +22747,7 @@ function renderDvccCards(data) {
     // Banner first: it is global, so it must not depend on the Integrations markup
     // that the two early-returns below guard.
     if (data.dvccState !== undefined) updateDvccNotice(Number(data.dvccState), Number(data.dvccRxSrcAddr), Number(data.dvccNoLimitStop) === 1);
+    if (data.dvccState !== undefined) updateFollowNote(Number(data.dvccState));
     const row = document.getElementById('dvccStatus_row');
     const card = document.getElementById('li_dvccStatus_card');
     if ((!row && !card) || data.dvccState === undefined) return;
@@ -22870,6 +22871,23 @@ function renderDvccCards(data) {
     const btnRvc = document.getElementById('rvcUseBtn');
     if (btnVic) { btnVic.disabled = !isRvc; setText('vicUseBtn', isRvc ? 'Use Victron GX' : 'In use'); }
     if (btnRvc) { btnRvc.disabled = isRvc; setText('rvcUseBtn', isRvc ? 'In use' : 'Use RV-C'); }
+}
+
+// Beside the stage pill for as long as Charge-Limit Follow is following (state 3), whether or not the external limits
+// are the ones holding output back right now (that is EXT LIMIT): the stage shown is still this regulator's own.
+function updateFollowNote(st) {
+    const el = document.getElementById('follow-note');
+    if (!el) return;
+    const on = st === 3;
+    if (on) {
+        const vic = ((document.getElementById('dvccSrcType_echo') || {}).textContent || '').indexOf('Victron') >= 0;
+        const word = vic ? 'GX' : 'BMS';
+        const tip = vic ? "Following the Victron GX's charge limits" : "Following the RV-C battery's charge limits";
+        if (el.textContent !== word) el.textContent = word;
+        if (el.title !== tip) el.title = tip;
+    }
+    const d = on ? '' : 'none';
+    if (el.style.display !== d) el.style.display = d;
 }
 
 function updateDvccNotice(st, srcAddr, stopped) {

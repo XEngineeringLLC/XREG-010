@@ -16,7 +16,7 @@
 
 // Must be strict semver ^\d+\.\d+\.\d+$ — no suffixes, no leading v. Compared as an integer
 // major*10000 + minor*100 + patch, so the ceiling is 999.99.99 (minor/patch cannot exceed 99).
-const char *FIRMWARE_VERSION = "0.0.13";
+const char *FIRMWARE_VERSION = "0.0.14";
 
 // Stable proxy domain in front of the Supabase "ota" bucket, so hosting can move without a re-flash.
 // Download uses setInsecure; integrity is the on-device RSA-4096 signature check (performOTAUpdate).
@@ -5789,7 +5789,7 @@ Stream *OutputStream = &Serial;
 // ===== NMEA2000 transmit (producer) settings — spec: Working Markdown Docs/NMEA2K_TRANSMIT_SPEC.md =====
 int n2kTxEnable = 0;        // master transmit switch; 0 = listen-only (no bus presence). A change joins/leaves the bus live (n2kApplyNodeConfig)
 int n2kDeviceInstance = 0;  // N2K device instance (bump for a second regulator on the same bus)
-int n2kBattEnable = 1;      // battery bank 127508+127506 pair
+int n2kBattEnable = 0;      // battery bank 127508+127506 pair (off: a GX or battery monitor usually already sends the bank at instance 0)
 int n2kBattInstance = 0;
 int n2kBattCfgEnable = 0;   // 127513 battery configuration (off: a BMV/shunt device often already claims the bank's instance)
 int n2kAltEnable = 1;       // alternator as its own DC instance: 127508 + 127506 DCType=Alternator

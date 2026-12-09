@@ -680,8 +680,10 @@ struct DvccVicNack {
 };
 static DvccVicNack dvccVicNackQ[4];
 static uint8_t dvccVicNackN = 0;
-static bool dvccVicCapDue = false;     // 0xEDF0 capacity broadcast owed: a request, or a change after one
-static bool dvccVicAsked = false;      // a GX has asked for the capacity since boot, so a change is broadcast unasked
+static bool dvccVicNackLost = false;   // a refusal did not fit the queue: the broadcast 0x8500 is owed instead
+static uint16_t dvccVicNackLostReg = 0;
+static bool dvccVicCapDue = false;     // 0xEDF0 capacity broadcast owed: a request, a change, an address claim, or follow coming on
+static bool dvccVicCapGoneDue = false; // 0xEDF0 = 0xFFFF owed: follow went off, so the GX drops DVCC at once (vecan-dbus asks only once)
 static uint16_t dvccVicCapSent = 0;    // raw value of the last 0xEDF0 sent
 static bool dvccVicEchoDue = false;    // 0x2015 echo owed: the share received, broadcast back as the value regulated to
 static uint8_t dvccVicEchoVal[4];
@@ -1030,10 +1032,10 @@ static bool dvccVicHandleReg(uint16_t vreg, const unsigned char *p, int len, uin
     uint16_t raw = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
     dvccVicShare = (raw == 0xFFFF) ? NAN : raw * 0.1f;
     dvccVicShareMs = now;
-    if (raw != 0xFFFF) {  // accepted: broadcast back as the value regulated to, byte for byte (Revatek's shipped reply)
-      for (uint8_t i = 0; i < 4; i++) dvccVicEchoVal[i] = (i < len) ? p[i] : 0;
-      dvccVicEchoDue = true;
-    }
+    // Accepted: broadcast back byte for byte (Revatek's shipped reply). A 0xFFFF withdrawal is echoed too: VE.Can confirms
+    // every successful command by broadcasting the new value.
+    for (uint8_t i = 0; i < 4; i++) dvccVicEchoVal[i] = (i < len) ? p[i] : 0;
+    dvccVicEchoDue = true;
   } else if (vreg == 0x0351) {
     float cvl = NAN, ccl = NAN;
     if (!dvccDecodeVreg351(p, len, cvl, ccl)) return false;
@@ -1091,39 +1093,54 @@ static bool dvccVicHandleReg(uint16_t vreg, const unsigned char *p, int len, uin
 }
 
 static void dvccVicQueueNack(uint8_t dest, uint16_t reg, uint16_t code) {
-  if (dvccVicNackN >= sizeof(dvccVicNackQ) / sizeof(dvccVicNackQ[0])) return;
+  if (dvccVicNackN >= sizeof(dvccVicNackQ) / sizeof(dvccVicNackQ[0])) {
+    dvccVicNackLost = true;
+    dvccVicNackLostReg = reg;
+    return;
+  }
   dvccVicNackQ[dvccVicNackN].dest = dest;
   dvccVicNackQ[dvccVicNackN].reg = reg;
   dvccVicNackQ[dvccVicNackN].code = code;
   dvccVicNackN++;
 }
 
+// The capacity is offered (0xEDF0 answered with a value, 0x2015 taken) while follow is on, set to Victron, and not latched
+// untrusted. The state machine's own WAITING/SETTLING/STALE do not withdraw it: the GX's share is what ends them.
+static bool dvccVicOffering() {
+  return dvccEn == 1 && dvccSrcType == 0 && dvccState != DVCC_UNTRUSTED;
+}
+
 // The DVCC current handshake, this node's side (spec §20): a GX asks for the capacity with a read request (VREG 0x0001,
-// the register wanted in bytes 4-5), then sends its share as 0x2015 to this address. While follow is off, set to RV-C,
-// or latched untrusted, both are refused with 0x8100, and any other register asked for gets 0x8000 (unknown).
+// regId in bytes 4-5, AND mask in bytes 6-7), then sends its share as 0x2015 to this address. VE.Can's minimum rule (VE.Can
+// registers v24 §1.1): every request or command addressed to this node gets the value or a NACK; a broadcast one is never
+// NACKed. 0xEDF0 is the only readable register; not offered, it is refused with 0x8100. Registers the follow decoder takes
+// (0x0100, 0x0351, 0x2001, 0x2016, 0x2108) and 0x2015 while offered fall through to it; 0x0002 (VACK) is never answered.
 // Runs ahead of the receive gate, since a request needs an answer whenever this node is on the bus. True = handled here.
 static bool dvccVicServiceAddressed(uint8_t src, uint8_t dest, const unsigned char *buf, unsigned char len) {
-  if (!n2kNodeActive || n2kTxEnable != 1 || len < 6) return false;
+  if (!n2kNodeActive || n2kTxEnable != 1 || len < 4) return false;
   uint8_t self = NMEA2000.GetN2kSource();
   if (self > 251 || (dest != self && dest != 0xFF)) return false;
   if ((((uint16_t)buf[0] | ((uint16_t)buf[1] << 8)) & 0x07FF) != 358) return false;
   uint16_t vreg = (uint16_t)buf[2] | ((uint16_t)buf[3] << 8);
-  bool following = (dvccEn == 1 && dvccSrcType == 0 && dvccState != DVCC_UNTRUSTED);
+  bool offering = dvccVicOffering();
   if (vreg == 0x0001) {
+    if (len < 6) return true;
     uint16_t want = (uint16_t)buf[4] | ((uint16_t)buf[5] << 8);
-    if (want == 0xEDF0 && following) {
-      dvccVicAsked = true;
-      dvccVicCapDue = true;
-    } else if (dest == self) {
-      dvccVicQueueNack(src, want, (want == 0xEDF0) ? 0x8100 : 0x8000);
-    }
+    uint16_t mask = (len >= 8) ? (uint16_t)((uint16_t)buf[6] | ((uint16_t)buf[7] << 8)) : 0xFFFF;
+    bool asksCap = ((0xEDF0 & mask) == (want & mask));
+    if (asksCap && offering) dvccVicCapDue = true;
+    else if (dest == self) dvccVicQueueNack(src, want, asksCap ? 0x8100 : 0x8000);
     return true;
   }
-  if (vreg == 0x2015 && dest == self && !following) {
+  if (dest != self || vreg == 0x0002) return false;
+  if (vreg == 0x2015) {
+    if (offering) return false;
     dvccVicQueueNack(src, 0x2015, 0x8100);
     return true;
   }
-  return false;
+  if (vreg == 0x0100 || vreg == 0x0351 || vreg == 0x2001 || vreg == 0x2016 || vreg == 0x2108) return false;
+  dvccVicQueueNack(src, vreg, (vreg == 0xEDF0) ? 0x8200 : 0x8000);  // 0x8200 = command not supported (0xEDF0 is read-only)
+  return true;
 }
 
 // Capacity advertised in 0xEDF0 (un16, 0.1 A): the Command Limit within the largest Charge Rate Limits entry, the most
@@ -1154,6 +1171,18 @@ static bool dvccVicTxCompose(tN2kMsg &m) {
     v[1] = (uint8_t)(n.reg >> 8);
     v[2] = (uint8_t)(n.code & 0xFF);
     v[3] = (uint8_t)(n.code >> 8);
+  } else if (dvccVicNackLost) {
+    dvccVicNackLost = false;
+    vreg = 0x0002;  // broadcast 0x8500: a refusal could not be sent for lack of room
+    v[0] = (uint8_t)(dvccVicNackLostReg & 0xFF);
+    v[1] = (uint8_t)(dvccVicNackLostReg >> 8);
+    v[2] = 0x00;
+    v[3] = 0x85;
+  } else if (dvccVicCapGoneDue) {
+    dvccVicCapGoneDue = false;
+    dvccVicCapSent = 0xFFFF;
+    vreg = 0xEDF0;
+    v[0] = v[1] = 0xFF;
   } else if (dvccVicCapDue) {
     dvccVicCapDue = false;
     dvccVicCapSent = dvccVicCapacityRaw();
@@ -1557,6 +1586,36 @@ static void dvccWifiTake() {
   if (dvccSrcType == 0) dvccVicIngestMerged();
 }
 
+// vecan-dbus asks for 0xEDF0 once, when this node appears; a NACK then leaves the GX without DVCC current control until
+// it restarts. So the capacity is announced unasked (VE.Can: a value changed from outside the bus is broadcast): when it
+// becomes offered, after each address claim (2 s settled, as 126998), and on any change; 0xFFFF when it stops being offered.
+static void dvccVicAnnounceTick() {
+  static bool lastOffer = false;
+  static int lastAddr = -1;
+  static uint8_t onBusTicks = 0;
+  int addr = n2kSrcAddrLive;
+  bool onBus = n2kTxEnable == 1 && n2kNodeActive && addr >= 0 && addr <= 251 && NMEA2000.GetN2kSource() == (uint8_t)addr;
+  if (!onBus || addr != lastAddr) {
+    onBusTicks = 0;
+    lastAddr = onBus ? addr : -1;
+    lastOffer = false;
+    if (!onBus) return;
+  }
+  if (onBusTicks < 2) {
+    onBusTicks++;
+    return;
+  }
+  bool offer = dvccVicOffering();
+  if (offer && (!lastOffer || dvccVicCapacityRaw() != dvccVicCapSent)) {
+    dvccVicCapGoneDue = false;
+    dvccVicCapDue = true;
+  } else if (!offer && lastOffer) {
+    dvccVicCapDue = false;
+    dvccVicCapGoneDue = true;
+  }
+  lastOffer = offer;
+}
+
 // Trust state machine (spec §3), 1 Hz. The clamps are also gated on dvccEn at the application sites, so
 // a mid-session disable takes effect before the next tick.
 void dvccTick() {
@@ -1566,8 +1625,7 @@ void dvccTick() {
   if ((uint32_t)(now - lastTickMs) < 1000UL) return;
   lastTickMs = now;
   dvccAuthIdentityRefresh();
-  // A GX that asked for the capacity is told again when it changes: Command Limit, Charge Rate Limits, or the table mode
-  if (dvccVicAsked && dvccEn == 1 && dvccSrcType == 0 && dvccVicCapacityRaw() != dvccVicCapSent) dvccVicCapDue = true;
+  dvccVicAnnounceTick();
 
   static uint32_t lastSeenCount = 0;
   static uint32_t settleStartMs = 0;
@@ -1693,12 +1751,19 @@ void dvccTick() {
 
 // ===== NMEA2000 transmit (producer) — spec: Working Markdown Docs/NMEA2K_TRANSMIT_SPEC.md =====
 
+// Charging under a followed authority's limits reads as external control on both state PGNs, as a Wakespeed under BMS
+// control does (Victron bench test 2026-12-08: vecan-dbus shows "External control" for it).
+static bool n2kUnderExternalControl() {
+  return dvccEn == 1 && dvccState == DVCC_FOLLOWING;
+}
+
 tN2kChargeState n2kChargeStateFromStage(uint8_t stage) {
+  bool ext = n2kUnderExternalControl();
   switch (stage) {
-    case CHARGE_STAGE_BULK: return N2kCS_Bulk;
-    case CHARGE_STAGE_ABSORPTION: return N2kCS_Absorption;
-    case CHARGE_STAGE_FLOAT: return N2kCS_Float;
-    case CHARGE_STAGE_MAINTAIN: return N2kCS_Float;
+    case CHARGE_STAGE_BULK: return ext ? N2kCS_Constant_VI : N2kCS_Bulk;
+    case CHARGE_STAGE_ABSORPTION: return ext ? N2kCS_Constant_VI : N2kCS_Absorption;
+    case CHARGE_STAGE_FLOAT: return ext ? N2kCS_Constant_VI : N2kCS_Float;
+    case CHARGE_STAGE_MAINTAIN: return ext ? N2kCS_Constant_VI : N2kCS_Float;
     case CHARGE_STAGE_MANUAL:
     case CHARGE_STAGE_TARGET_V:
     case CHARGE_STAGE_COMMISSION: return N2kCS_Constant_VI;
@@ -1709,11 +1774,12 @@ tN2kChargeState n2kChargeStateFromStage(uint8_t stage) {
 // 127750 operating state: the numbers a Victron GX shows as /State. Hub1 (0xFC) is the GX's "External control".
 // No Fault mapping: SYS_MODE_FAULT also covers ordinary stops (shutdown ramp, commissioning rest), so it would lie.
 tN2kConvMode n2kConvModeFromStage(uint8_t stage) {
+  bool ext = n2kUnderExternalControl();
   switch (stage) {
-    case CHARGE_STAGE_BULK: return N2kCICS_Bulk;
-    case CHARGE_STAGE_ABSORPTION: return N2kCICS_Absorption;
+    case CHARGE_STAGE_BULK: return ext ? N2kCICS_Hub1 : N2kCICS_Bulk;
+    case CHARGE_STAGE_ABSORPTION: return ext ? N2kCICS_Hub1 : N2kCICS_Absorption;
     case CHARGE_STAGE_FLOAT:
-    case CHARGE_STAGE_MAINTAIN: return N2kCICS_Float;
+    case CHARGE_STAGE_MAINTAIN: return ext ? N2kCICS_Hub1 : N2kCICS_Float;
     case CHARGE_STAGE_MANUAL:
     case CHARGE_STAGE_TARGET_V:
     case CHARGE_STAGE_COMMISSION: return N2kCICS_Hub1;
