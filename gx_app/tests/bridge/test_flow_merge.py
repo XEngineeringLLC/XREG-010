@@ -1329,10 +1329,13 @@ def wait_dev(serial='', since=0.0, n2k=None, key='alternator:7', product='Altern
 
 
 class TestAltSerialWait(unittest.TestCase):
-    def test_unique_number_is_the_chip_ids_low_21_bits(self):
-        # the bench regulator: uid 000088621AD9B4DC, vecan-dbus service ..._uc1684700, /N2kUniqueNumber 1684700
-        self.assertEqual(xc.n2k_unique('000088621AD9B4DC'), 1684700)
+    def test_unique_number_is_the_macs_device_bytes(self):
+        # the bench regulator: uid 000088621AD9B4DC = MAC DC:B4:D9:1A:62:88; device bytes 1A 62 88 -> 0x1A6288
+        self.assertEqual(xc.n2k_unique('000088621AD9B4DC'), 0x1A6288)
         self.assertIsNone(xc.n2k_unique('not hex'))
+        # a regulator still on older firmware claims the low 21 bits (vecan-dbus service ..._uc1684700)
+        self.assertEqual(xc.n2k_uniques(['000088621AD9B4DC']), {0x1A6288, 1684700})
+        self.assertEqual(xc.n2k_uniques(['not hex']), set())
 
     def test_listed_after_the_wait(self):
         for since, listed in ((0.0, False), (xc.ALT_SERIAL_WAIT_S - 0.1, False), (xc.ALT_SERIAL_WAIT_S, True), (300.0, True)):

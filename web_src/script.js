@@ -1259,6 +1259,8 @@ const CSV2_FIELDS = [
     "n2kBusOffCount",          // bus-off recoveries since boot
     "n2kRxLost",               // frames our receive queue / FIFO lost since boot (load on us, never wiring; diagnostics only)
     "n2kNodesHeard",           // other nodes heard in the last 60 s
+    "n2kBoKind",               // this boot's newest bus-off: 0 none, 1 too short to tell, 2 heard nothing, 3 receive errors too, 4 sending failed after clean receive
+    "n2kBoHoldS",              // seconds before the CAN controller restarts after a bus-off (0 = running)
     "LargestPSRAMBlock",       // largest contiguous free PSRAM block, KB (sampled every 20 s with the field cut, held while charging)
     "dvccRxCanCvl",            // Victron source, VE.Can carrier CVL (V x100); ts_DvccVeCan is its age
     "dvccRxCanCcl",            // VE.Can carrier CCL (A x10), 0 under a stop-charging command
@@ -25319,6 +25321,8 @@ async function downloadLogsRun() {
         { href: '/pidlog.csv', name: `pidlog_${ts}${sfx}.csv`, ring: 'control-loop' },
         // The bus log has rows only once NMEA 2000 has run: with it off now, a missing or header-only file is expected.
         { href: '/n2kbuslog.csv', name: `n2kbuslog_${ts}${sfx}.csv`, optional: !(Number(g_lastCsv2 && g_lastCsv2.n2kBusVerdict) > 0) },
+        // Bus-offs kept through power-off; none recorded is the usual case.
+        { href: '/n2kbusoffs.csv', name: `n2kbusoffs_${ts}${sfx}.csv`, optional: true },
     ];
     const saves = [];    // { saved: deliverFile promise, ring } for every file in this batch
     const missed = [];   // rings that did not download
@@ -25658,11 +25662,13 @@ async function pollLogRequest() {
         const cvB64       = await fetchLogBase64('/cvlog.bin');
         const longtermB64 = await fetchLogBase64('/longTermPlots.bin');  // multi-day trend ring (whole-trip context)
         const n2kbuslog   = await fetchLogText('/n2kbuslog.csv');        // per-minute NMEA 2000 bus health, 24 h
+        const n2kbusoffs  = await fetchLogText('/n2kbusoffs.csv');       // NMEA 2000 bus-offs, kept through power-off
         const canCap      = await logRelayCanCaptureFinish(canCapRun);   // { text, status }; text null when skipped or failed
 
         const logsIncluded = [];
         const logs = {};
         if (n2kbuslog != null) { logs.n2kbuslog = n2kbuslog; logsIncluded.push('n2kbuslog'); }
+        if (n2kbusoffs != null) { logs.n2kbusoffs = n2kbusoffs; logsIncluded.push('n2kbusoffs'); }
         if (canCap.text != null) { logs.can_capture = canCap.text; logsIncluded.push('can_capture'); }
         if (thermal != null) { logs.thermal = thermal; logsIncluded.push('thermal'); }
         if (pid != null) { logs.pid = pid; logsIncluded.push('pid'); }
@@ -25779,6 +25785,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
 // ── NMEA 2000 bus health (CSV2), device roster (/n2kNodes), bus recording (/canCapture) ──
 const N2K_BUS_WORDS = ['Off', 'Connected', 'Nothing heard', 'Receive errors', 'Nobody answering', 'Restarted after errors'];
+// CSV2 n2kBoKind (N2K_BO_KIND_* in the firmware): what the counts before the latest shutdown show.
+const N2K_BO_WHY = {
+    2: 'Before the latest one it heard nothing at all, so its own link to the bus was down. ',
+    3: 'It was getting receive errors as well, so the bus itself was disturbed: check the terminators and connectors. ',
+    4: 'It was receiving cleanly until its messages started failing, so the connection or the bus power dropped out. ',
+};
 
 function n2kBusVerdictText(code, data) {
     switch (code) {
@@ -25794,10 +25806,23 @@ function n2kBusVerdictText(code, data) {
             const n = Number(data.n2kBusOffCount);
             const times = (!Number.isFinite(n) || n < 1) ? ''
                 : (n === 1 ? ' (once since startup)' : ' (' + groupInt(n) + ' times since startup)');
-            return 'The regulator’s NMEA 2000 controller shut down after repeated bus errors and restarted' + times + '. Check the cable and the bus power.';
+            const why = N2K_BO_WHY[Number(data.n2kBoKind)] || '';
+            const hold = Number(data.n2kBoHoldS);
+            return 'The regulator’s NMEA 2000 controller shut down after repeated bus errors and restarted' + times + '. '
+                + why + 'Check the cable and the bus power.' + (hold > 0 ? ' Next restart in ' + groupInt(hold) + ' s.' : '');
         }
     }
     return '';
+}
+
+// 16 s: the driver's longest hold-off (BUSOFF_WAIT_MAX_MS in NMEA2000_esp32_xeng.h).
+function n2kBusOffLongestText(data) {
+    let best = '';
+    for (const k of Object.keys(N2K_BO_WHY)) {
+        const t = n2kBusVerdictText(5, Object.assign({}, data, { n2kBoKind: Number(k), n2kBoHoldS: 16 }));
+        if (t.length > best.length) best = t;
+    }
+    return best;
 }
 
 function n2kBusOnCsv2(data) {
@@ -25816,9 +25841,10 @@ function n2kBusOnCsv2(data) {
         if (st) {
             if (st.dataset.v !== String(code)) st.dataset.v = String(code);
             // Every text stays filled (hidden ones only invisible) so the shared cell keeps the longest one's height.
+            // A hidden bus-off text carries its longest cause and hold-off, so its cause appearing never moves the rows below.
             st.querySelectorAll('[data-code]').forEach(sp => {
                 const c = Number(sp.dataset.code);
-                setText(sp, n2kBusVerdictText(c, data));
+                setText(sp, (c === 5 && code !== 5) ? n2kBusOffLongestText(data) : n2kBusVerdictText(c, data));
                 sp.classList.toggle('on', c === code);
             });
         }

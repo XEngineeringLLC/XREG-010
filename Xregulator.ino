@@ -5828,8 +5828,8 @@ int rvcDevPriority = 80;    // RV-C device priority, spec Table 6.5.2b: 80 = Cha
 // Deliberately absent from N2kTransmitMessages[]: RV-C DGNs are not N2K PGNs, so listing them in
 // the library's 126464 transmit-PGN reply would be a false claim about our N2K capability.
 
-uint32_t n2kTxCount = 0;      // frames/messages accepted by SendMsg since Reset Peak Values
-uint32_t n2kTxDropCount = 0;  // SendMsg failures (TX queue + retry ring full — normal when no bus is attached)
+uint32_t n2kTxCount = 0;      // messages SendMsg accepted and the driver did not drop (n2kSendCounted), since Reset Peak Values
+uint32_t n2kTxDropCount = 0;  // SendMsg failures (TX queue + retry ring full) and frames dropped while the controller is off — normal when no bus is attached
 int n2kSrcAddrLive = -1;      // claimed source address; -1 = not claimed / listen-only
 uint8_t n2kAddrPending = 255;    // address-claim result awaiting NVS persist (255 = none) — flushed field-off only, per the no-flash-in-control-path rule
 uint8_t n2kPreferredAddr = 22;   // address a (re)join claims first: the NVS value at boot, then the latest claim result
@@ -6006,6 +6006,40 @@ N2kBusRow *n2kBusLog = nullptr;
 uint16_t n2kBusLogHead = 0, n2kBusLogCount = 0;
 volatile uint32_t n2kBusLogSeq = 0;  // odd while a row is being written; /n2kbuslog.csv copies and retries on a change
 int n2kDayWorst = 0, n2kDayBusOffs = 0, n2kDayRxLost = 0, n2kDayNodesMax = 0;  // CLOUD_DAILY_LIST rows, from n2kBusDailyRefresh()
+// Bus-off record (§16.9): the driver's bus-off events and what their counts show, kept through power-off as NVS blob
+// "n2kBoff" (saveNVSDataFull). n2kBusTick copies each new event; the 9th bus-off of one episode (streak 8, after
+// hold-offs 0+1+2+4+8+16+16+16 = 63 s, past the ~45 s make/break of a tapped lead) gets the episode's last own record and
+// every later one folds into it as a repeat, so a fault that lasts hours keeps its start instead of 16 identical records.
+struct N2kBusOffRec {
+  uint32_t stamp;      // epoch s, or uptime s when flags bit 0 is set
+  uint32_t session;    // g_sessionId of the boot it happened in
+  uint32_t runMs, rxInRun, berrInRun, climbMs;   // as tNMEA2000_esp32::tBusOffEvent
+  uint16_t recoverMs, waitMs;
+  uint16_t repeats;    // later bus-offs of the same episode folded in; the other fields are the newest one's
+  uint8_t tecWarn, recWarn, recPeak;
+  uint8_t streak;      // position in its episode, 0 = the first (the hold-offs grow with it)
+  uint8_t kind;        // N2K_BO_KIND_*
+  uint8_t flags;
+};
+static_assert(sizeof(N2kBusOffRec) == 36, "N2kBusOffRec is stored in NVS: change N2K_BO_VER with its layout");
+#define N2K_BO_N 16           // 16 x 36 B: an episode's 9 records plus 7 more, 584 B of NVS with the header
+#define N2K_BO_VER 1
+#define N2K_BO_KEEP_STREAK 8  // see above
+#define N2K_BO_KIND_SHORT  1  // nothing received and no receive errors, but the run was too short to expect a frame
+#define N2K_BO_KIND_DEAF   2  // nothing received and no receive errors over a run long enough to expect 5+ frames
+#define N2K_BO_KIND_NOISY  3  // receive errors in the run too: the bus itself was disturbed
+#define N2K_BO_KIND_TXONLY 4  // frames received cleanly, then transmissions failed
+struct N2kBusOffStore {
+  uint8_t ver, count, head, spare;   // head = next slot to write
+  uint32_t total;                    // bus-offs recorded since the store began, repeats included
+  N2kBusOffRec rec[N2K_BO_N];
+};
+N2kBusOffStore *n2kBo = nullptr;     // PSRAM; written by n2kBusTick (Core 1), copied by saveNVSDataFull and /n2kbusoffs.csv
+volatile uint32_t n2kBoSeq = 0;      // odd while n2kBusTick writes; readers copy and retry on a change
+uint32_t prev_n2kBoSeq = 0;          // saveNVSDataFull's shadow
+uint8_t n2kBoKindLast = 0;           // CSV2 n2kBoKind: kind of this boot's newest bus-off, 0 = none since boot
+bool n2kBusOffStoreReady();
+int n2kBoHoldLeftS();
 bool n2kBusRunning();
 bool n2kClockTrusted();
 void n2kBusTick();
@@ -6263,6 +6297,9 @@ void setup() {
   pinMode(4, OUTPUT);     // This pin is used to provide a high signal to Field Enable pin
   digitalWrite(4, LOW);   // Start with field off
   gpio4IsLow = true;      // keep the shadow in sync — field starts off
+  // CAN TXD floats from reset until the TWAI driver takes it in NMEA2000.Open(); the ISO1050's own 1 MOhm pull-up is all
+  // that holds it recessive meanwhile. Drive it recessive now.
+  tNMEA2000_esp32::HoldTxRecessive(ESP32_CAN_TX_PIN);
 
   // Serial.end();  // Disabled 2026-06-24 to test if needed — at first line of setup() Serial was never begun, so this should be a no-op. Delete if next flash is fine.
   delay(100);

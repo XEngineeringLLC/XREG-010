@@ -797,8 +797,8 @@ enum Csv2Index {
   CSV2_blameIdx3, CSV2_blameUs3,
   CSV2_ft_n2kTx_win,   // NMEA2000 transmit tick worst µs (window)
   CSV2_ft_n2kTx_ses,   // NMEA2000 transmit tick worst µs (session)
-  CSV2_n2kTxCount,     // N2K messages accepted by SendMsg since Reset Peak Values
-  CSV2_n2kTxDrops,     // N2K messages dropped (TX queue + retry ring full — normal with no bus attached)
+  CSV2_n2kTxCount,     // N2K messages accepted by SendMsg and not dropped by the driver, since Reset Peak Values
+  CSV2_n2kTxDrops,     // N2K messages dropped (TX queue + retry ring full, or controller off after a bus-off — normal with no bus attached)
   CSV2_n2kSrcAddr,     // claimed N2K source address; -1 = listen-only / not claimed
   CSV2_n2kRxBattV,     // received 127508 battery voltage (V ×100; -2000000000 = not available)
   CSV2_n2kRxBattA,     // received 127508 battery current (A ×100, signed; -2000000000 = not available)
@@ -883,6 +883,8 @@ enum Csv2Index {
   CSV2_n2kBusOffCount,      // bus-off recoveries since boot
   CSV2_n2kRxLost,           // received frames lost (driver queue full + controller FIFO overrun) while NMEA 2000 runs, since boot
   CSV2_n2kNodesHeard,       // distinct source addresses heard within N2K_HEARD_MS (75 s), ours excluded
+  CSV2_n2kBoKind,           // this boot's newest bus-off: 0 none, else N2K_BO_KIND_* (1 too short to tell, 2 heard nothing, 3 receive errors too, 4 sending failed after clean receive)
+  CSV2_n2kBoHoldS,          // seconds before the CAN controller restarts after a bus-off; 0 = running or in hardware recovery
   CSV2_LargestPSRAMBlock,   // largest contiguous free PSRAM block, KB (cpuLoadTask walk every 20 s, field cut only; held while charging)
   // DVCC Victron source, per carrier (dvccRxCvl/Ccl above is their merge); ages in TS_DvccVeCan / TS_DvccWifi
   CSV2_dvccRxCanCvl,        // VE.Can carrier CVL as last merged (V x100; -2000000000 = none)
@@ -3916,6 +3918,57 @@ static void handleN2kBusLog(AsyncWebServerRequest *request) {
   sendPsramText(request, "text/csv", out, n);
 }
 
+// GET /n2kbusoffs.csv: the kept bus-off record (§16.9), oldest first, from one copy taken between n2kBusTick's writes.
+static void handleN2kBusOffs(AsyncWebServerRequest *request) {
+  if (!n2kBo || n2kBo->count == 0) {
+    request->send(200, "text/plain", "No NMEA 2000 bus-offs recorded.");
+    return;
+  }
+  const size_t LINE = 160;  // worst-case row
+  const size_t cap = 256 + (size_t)N2K_BO_N * LINE;
+  N2kBusOffStore *cp = (N2kBusOffStore *)ps_malloc(sizeof(N2kBusOffStore));
+  char *out = (char *)ps_malloc(cap);
+  if (!cp || !out) {
+    free(cp);
+    free(out);
+    request->send(503, "text/plain", "bus-off record unavailable - out of memory");
+    return;
+  }
+  bool got = false;
+  for (uint8_t tries = 0; tries < 4 && !got; tries++) {
+    uint32_t q = n2kBoSeq;
+    if (q & 1) continue;
+    __sync_synchronize();
+    memcpy(cp, n2kBo, sizeof(N2kBusOffStore));
+    __sync_synchronize();
+    got = (n2kBoSeq == q);
+  }
+  if (!got) {
+    free(cp);
+    free(out);
+    request->send(503, "text/plain", "bus-off record busy - retry");
+    return;
+  }
+  static const char *const KIND[5] = { "", "too_short_to_tell", "heard_nothing", "receive_errors", "send_failed_after_clean_receive" };
+  size_t n = (size_t)snprintf(out, cap, "time,time_kind,boot,this_boot,ran_ms,frames_received,bus_errors,warning_to_busoff_ms,"
+                                        "tec_at_warning,rec_at_warning,rec_peak,recovery_ms,holdoff_s,episode_position,repeats,kind\n");
+  const uint8_t cnt = cp->count <= N2K_BO_N ? cp->count : N2K_BO_N;
+  for (uint8_t k = 0; k < cnt && n + LINE < cap; k++) {
+    const N2kBusOffRec &r = cp->rec[(cp->head + N2K_BO_N - cnt + k) % N2K_BO_N];
+    char tw[4] = "", rw[4] = "", rc[6] = "";
+    if (r.tecWarn != 255) snprintf(tw, sizeof(tw), "%u", (unsigned)r.tecWarn);
+    if (r.recWarn != 255) snprintf(rw, sizeof(rw), "%u", (unsigned)r.recWarn);
+    if (r.recoverMs != tNMEA2000_esp32::RECOVER_PENDING) snprintf(rc, sizeof(rc), "%u", (unsigned)r.recoverMs);
+    n += (size_t)snprintf(out + n, cap - n, "%lu,%s,%lu,%d,%lu,%lu,%lu,%lu,%s,%s,%u,%s,%u,%u,%u,%s\n", (unsigned long)r.stamp,
+                          (r.flags & 1) ? "uptime_s" : "epoch", (unsigned long)r.session, r.session == g_sessionId ? 1 : 0,
+                          (unsigned long)r.runMs, (unsigned long)r.rxInRun, (unsigned long)r.berrInRun, (unsigned long)r.climbMs,
+                          tw, rw, (unsigned)r.recPeak, rc, (unsigned)(r.waitMs / 1000U), (unsigned)r.streak, (unsigned)r.repeats,
+                          r.kind <= 4 ? KIND[r.kind] : "");
+  }
+  free(cp);
+  sendPsramText(request, "text/csv", out, n);
+}
+
 void setupServer() {
 
   static bool serverInitialized = false;
@@ -4526,6 +4579,7 @@ void setupServer() {
   server.on("/n2kNodes", HTTP_GET, handleN2kNodes);
   server.on("/canCapture", HTTP_GET, handleCanCapture);
   server.on("/n2kbuslog.csv", HTTP_GET, handleN2kBusLog);
+  server.on("/n2kbusoffs.csv", HTTP_GET, handleN2kBusOffs);
 
   // ── Console history: device-side source of truth for the Download Logs console file ──
   // Lines: epoch \t millis \t message (pre-2020 epoch = clock unsynced, client shows uptime). Entries are memcpy'd under
@@ -12803,6 +12857,7 @@ void SendWifiData() {
                                "%d,%d,%d,%d,%d,%d,"   // +6 sensor faults: fault mask, battery-temperature state, limp tier, steady mask, required-fault count, battery-current state
                                "%d,%d,%d,%d,%lu,%lu,%lu,%lu,%d,"   // +9 board field ceilings: current, heat, binding term, corrected R, lifetime/session seconds at each, die-temp-lost count
                                "%d,%d,%d,%d,%d,%d,%d,"   // +7 NMEA 2000 bus health: verdict, TEC, REC, frames received, bus-offs, lost frames, nodes heard
+                               "%d,%d,"         // +2 NMEA 2000 bus-off: newest kind, restart hold-off left (s)
                                "%d,"            // +1 largest free PSRAM block (KB)
                                "%d,%d,%d,%d,"   // +4 DVCC Victron carriers: VE.Can CVL/CCL, WiFi CVL/CCL
                                "%d,%d,"         // +2 DVCC: VE.Can share addressed to this node, Stop Charging Without Limits holding
@@ -13451,6 +13506,8 @@ void SendWifiData() {
                                (int)(tNMEA2000_esp32::BusStats.busOffCount & 0x7FFFFFFF),                   // CSV2_n2kBusOffCount
                                (int)(n2kRxLostRun & 0x7FFFFFFF),                         // CSV2_n2kRxLost
                                (int)n2kNodesHeard,                                       // CSV2_n2kNodesHeard
+                               (int)n2kBoKindLast,                                       // CSV2_n2kBoKind
+                               n2kBoHoldLeftS(),                                         // CSV2_n2kBoHoldS
                                SafeInt(LargestPSRAMBlock),                               // CSV2_LargestPSRAMBlock
                                SafeInt(dvccRxCanCvl, 100),                               // CSV2_dvccRxCanCvl
                                SafeInt(dvccRxCanCcl, 10),                                // CSV2_dvccRxCanCcl

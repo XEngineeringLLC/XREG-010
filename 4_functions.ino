@@ -1407,7 +1407,11 @@ if (!BMP388Disconnected) {
     if (settingExists(NK_n2kInstDesc1)) NMEA2000.SetInstallationDescription1(settingRead(NK_n2kInstDesc1).c_str());
     if (settingExists(NK_n2kInstDesc2)) NMEA2000.SetInstallationDescription2(settingRead(NK_n2kInstDesc2).c_str());
     NMEA2000.ReadResetInstallationDescriptionChanged();
-    NMEA2000.SetDeviceInformation((unsigned long)(mac & 0x1FFFFFUL),  // 21-bit unique number for address claim
+    // 21-bit NAME unique number from the MAC's device-specific bytes, last byte lowest (getEfuseMac() packs MAC byte 0
+    // lowest). Never the low 21 bits: those are the vendor prefix, the same on many boards. Mirrored by the GX bridge's
+    // n2k_unique() (gx_app/xregulator/bridge/xreg_core.py).
+    const uint32_t n2kUnique = (uint32_t)(((mac >> 40) & 0xFFU) | (((mac >> 32) & 0xFFU) << 8) | (((mac >> 24) & 0x1FU) << 16));
+    NMEA2000.SetDeviceInformation((unsigned long)n2kUnique,  // unique number for address claim
                                   141,    // device function: DC Generator/Alternator
                                   35,     // device class: Electrical Generation
                                   2046);  // open manufacturer code (no NMEA membership)

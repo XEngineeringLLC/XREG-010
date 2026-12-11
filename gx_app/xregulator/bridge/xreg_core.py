@@ -1753,12 +1753,25 @@ def through_meter(key, roles, m):
 
 
 def n2k_unique(uid):
-    # A regulator's NMEA 2000 NAME unique number, the low 21 bits of its chip ID (4_functions.ino SetDeviceInformation):
-    # vecan-dbus has it from address claim, before the serial, as /N2kUniqueNumber and in the service name (_uc<n>)
+    # A regulator's NMEA 2000 NAME unique number, its MAC's device bytes with the last byte lowest (4_functions.ino
+    # SetDeviceInformation; the uid is getEfuseMac() as hex, MAC byte 0 lowest): vecan-dbus has it from address claim,
+    # before the serial, as /N2kUniqueNumber and in the service name (_uc<n>)
     try:
-        return int(uid, 16) & 0x1FFFFF
+        mac = int(uid, 16)
     except (TypeError, ValueError):
         return None
+    return ((mac >> 40) & 0xFF) | (((mac >> 32) & 0xFF) << 8) | (((mac >> 24) & 0x1F) << 16)
+
+
+def n2k_uniques(uids):
+    # Every unique number these regulators may claim under: firmware before 0.0.14 claimed the chip ID's low 21 bits
+    # (the vendor prefix, shared by many boards), so one not yet updated still shows under that
+    out = set()
+    for u in uids:
+        n = n2k_unique(u)
+        if n is not None:
+            out |= {n, int(u, 16) & 0x1FFFFF}
+    return out
 
 
 def stored_twin(key, m):
@@ -1783,7 +1796,7 @@ def gx_devices(gx, memory=None, uid='', uids=(), peers=()):
     uids = list(uids) or [uid]
     ours = {alt_service(u) for u in uids} | {batt_service(u) for u in uids}
     twin = lambda serial: any(serial_matches(u, serial, uids) for u in uids)
-    uniques = {n2k_unique(u) for u in uids} - {None}
+    uniques = n2k_uniques(uids)
     memory = memory or {}
     out, seen = [], set()
     for d in (gx or {}).get('devices') or []:
@@ -4004,7 +4017,7 @@ class Manager:
 
     def _remember(self, snapshot, uids):
         changed, present = False, set()
-        uniques = {n2k_unique(u) for u in uids} - {None}
+        uniques = n2k_uniques(uids)
         # a key the GX now shows to be a pinned regulator's twin is never kept, whatever was stored under it
         for d in (snapshot or {}).get('devices') or []:
             serial = str(d.get('serial') or '').strip()
@@ -4049,7 +4062,7 @@ class Manager:
         # pinned regulator's, and one stored without a serial under the twin's identity (stored_twin). Clears a "draws
         # from the house bank" flag on anything but an Orion. True when something changed.
         changed = False
-        uniques = {n2k_unique(u) for u in uids} - {None}
+        uniques = n2k_uniques(uids)
         for key, m in list(self.gx_memory.items()):
             if m.get('k') == 'altx' and (any(serial_matches(u, m.get('s'), uids) for u in uids) or stored_twin(key, m)
                                          or (not m.get('s') and m.get('u') in uniques)):

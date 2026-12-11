@@ -2320,9 +2320,11 @@ static const RecGroup REC_GROUPS[] = {
 static const size_t REC_GROUP_COUNT = sizeof(REC_GROUPS) / sizeof(REC_GROUPS[0]);
 // Lifetime keys the record leaves alone: the zero-drift fit imports as its own tables row, so unticking that row keeps
 // this unit's. The barometer ring is this unit's own weather history and never imports.
+// The bus-off record is this unit's own NMEA 2000 history: kept too (and over 256 B, so never exported anyway).
 static const char *const REC_STORAGE_KEEP[] = {
   "ZFitValid", "ZFitSensor", "ZFitC", "ZFitB", "ZFitR2", "ZFitEpoch",
   "BaroHist", "BaroHistHead", "BaroHistEpch",
+  "n2kBoff",
 };
 static bool recStorageKept(const char *key) {
   for (size_t i = 0; i < sizeof(REC_STORAGE_KEEP) / sizeof(REC_STORAGE_KEEP[0]); i++)

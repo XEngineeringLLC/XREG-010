@@ -1359,6 +1359,116 @@ static struct {
   uint32_t busOff0, rx0, tx0, lost0, berr0;
 } n2kMin = {};
 
+// Receive rate over the last full minute with no bus-off, frames/s x 1000; 0 = none measured this boot.
+static uint32_t n2kRxRateMilliHz = 0;
+
+bool n2kBusOffStoreReady() {
+  if (n2kBo) return true;
+  n2kBo = (N2kBusOffStore *)ps_calloc(1, sizeof(N2kBusOffStore));
+  if (!n2kBo) return false;
+  n2kBo->ver = N2K_BO_VER;
+  return true;
+}
+
+static uint8_t n2kBusOffKind(const tNMEA2000_esp32::tBusOffEvent &e) {
+  if (e.recPeak > 0 || (e.recWarn != 255 && e.recWarn > 0)) return N2K_BO_KIND_NOISY;
+  if (e.rxInRun > 0) return N2K_BO_KIND_TXONLY;
+  // A live bus at the measured rate gives no frame in the run with probability e^-expected: 5 expected frames keeps a wrong
+  // "heard nothing" under 0.7 %.
+  uint64_t expectedX1000 = (uint64_t)n2kRxRateMilliHz * e.runMs / 1000ULL;
+  return expectedX1000 >= 5000ULL ? N2K_BO_KIND_DEAF : N2K_BO_KIND_SHORT;
+}
+
+static const char *const N2K_BO_SAY[5] = {
+  "",
+  "too short a run to tell why",
+  "nothing heard before it, so the regulator's own link to the bus was down (drop cable, its 12 V, or the transceiver)",
+  "receive errors as well, so the bus itself was disturbed (terminators, connectors, wiring)",
+  "received cleanly until sending failed, so the connection or the bus power dropped out",
+};
+
+int n2kBoHoldLeftS() {
+  const tNMEA2000_esp32::tBusStats &bs = tNMEA2000_esp32::BusStats;
+  if (bs.phase != tNMEA2000_esp32::PHASE_HOLDOFF) return 0;
+  int32_t left = (int32_t)(bs.lastBusOffMs + bs.restartWaitMs - pdTICKS_TO_MS(xTaskGetTickCount()));
+  return left <= 0 ? 0 : (int)((left + 999) / 1000);
+}
+
+// Copies the driver's new bus-off events into the kept record (n2kBo), once a second from n2kBusTick.
+static void n2kBusOffCopy() {
+  static uint32_t copied = 0;   // driver events copied so far
+  static int pendSlot = -1;     // record still waiting for its recovery time, and its driver event
+  static uint32_t pendIdx = 0;
+  const uint32_t n = tNMEA2000_esp32::BusOffEventCount();
+  if (n == copied && pendSlot < 0) return;
+  if (!n2kBusOffStoreReady()) return;
+  tNMEA2000_esp32::tBusOffEvent e;
+  if (pendSlot >= 0 && tNMEA2000_esp32::GetBusOffEvent(pendIdx, e) && e.recoverMs != tNMEA2000_esp32::RECOVER_PENDING) {
+    n2kBoSeq = n2kBoSeq + 1;
+    __sync_synchronize();
+    n2kBo->rec[pendSlot].recoverMs = e.recoverMs;
+    __sync_synchronize();
+    n2kBoSeq = n2kBoSeq + 1;
+    pendSlot = -1;
+  }
+  if (n - copied > tNMEA2000_esp32::BUSOFF_EVENTS) copied = n - tNMEA2000_esp32::BUSOFF_EVENTS;   // the driver no longer holds older ones
+  const uint32_t tickNow = pdTICKS_TO_MS(xTaskGetTickCount());
+  const bool ck = n2kClockTrusted();
+  const uint32_t ep = ck ? (uint32_t)getCurrentTimestamp() : 0;
+  for (; copied < n; copied++) {
+    if (!tNMEA2000_esp32::GetBusOffEvent(copied, e)) continue;
+    N2kBusOffRec r = {};
+    r.stamp = ck ? ep - (tickNow - e.ms) / 1000UL : e.ms / 1000UL;
+    r.flags = ck ? 0 : 1;
+    r.session = g_sessionId;
+    r.runMs = e.runMs;
+    r.rxInRun = e.rxInRun;
+    r.berrInRun = e.berrInRun;
+    r.climbMs = e.climbMs;
+    r.recoverMs = e.recoverMs;
+    r.waitMs = e.waitMs;
+    r.tecWarn = e.tecWarn;
+    r.recWarn = e.recWarn;
+    r.recPeak = e.recPeak;
+    r.streak = e.streak;
+    r.kind = n2kBusOffKind(e);
+    const uint8_t lastSlot = (uint8_t)((n2kBo->head + N2K_BO_N - 1) % N2K_BO_N);
+    const N2kBusOffRec *last = n2kBo->count ? &n2kBo->rec[lastSlot] : nullptr;
+    const bool fold = last && e.streak >= N2K_BO_KEEP_STREAK && last->streak >= N2K_BO_KEEP_STREAK && last->session == g_sessionId;
+    uint8_t slot;
+    n2kBoSeq = n2kBoSeq + 1;
+    __sync_synchronize();
+    if (fold) {
+      r.streak = last->streak;
+      r.repeats = last->repeats < 65535 ? (uint16_t)(last->repeats + 1) : 65535;
+      slot = lastSlot;
+    } else {
+      slot = n2kBo->head;
+      n2kBo->head = (uint8_t)((n2kBo->head + 1) % N2K_BO_N);
+      if (n2kBo->count < N2K_BO_N) n2kBo->count++;
+    }
+    n2kBo->rec[slot] = r;
+    n2kBo->total++;
+    __sync_synchronize();
+    n2kBoSeq = n2kBoSeq + 1;
+    pendSlot = (r.recoverMs == tNMEA2000_esp32::RECOVER_PENDING) ? slot : -1;
+    pendIdx = copied;
+    n2kBoKindLast = r.kind;
+    if (!fold) {
+      uint32_t rv = r.runMs;
+      const char *ru = "ms";
+      if (rv >= 600000UL) { rv /= 60000UL; ru = "min"; }
+      else if (rv >= 10000UL) { rv /= 1000UL; ru = "s"; }
+      queueConsoleMessageF("NMEA2000: bus-off after %lu %s running (%lu frames received, receive errors peaked at %u): %s. Restart hold-off %u s",
+                           (unsigned long)rv, ru, (unsigned long)r.rxInRun, (unsigned)r.recPeak, N2K_BO_SAY[r.kind],
+                           (unsigned)(r.waitMs / 1000U));
+    } else if (r.repeats == 1) {
+      queueConsoleMessageF("NMEA2000: bus-offs continue every %u s; from here each one is counted in a single record (/n2kbusoffs.csv)",
+                           (unsigned)(r.waitMs / 1000U));
+    }
+  }
+}
+
 // One line per verdict, indexed by code - 1; every format takes (number, TEC, REC).
 static const char *const N2K_BUS_SAY[5] = {
   "NMEA2000: bus OK, %lu other devices heard (TEC %lu, REC %lu)",
@@ -1377,6 +1487,7 @@ void n2kBusTick() {
   lastMs = now;
   const tNMEA2000_esp32::tBusStats &bs = tNMEA2000_esp32::BusStats;
   bool running = n2kBusRunning();
+  n2kBusOffCopy();
 
   // Recording: end time on a silent bus, the bus stopping, and the 15-minute free of a finished ring.
   if (canCap.active) {
@@ -1434,6 +1545,8 @@ void n2kBusTick() {
     r.rxFrames = rxNow - n2kMin.rx0;
     r.rxLost = (uint16_t)min(n2kRxLostRun - n2kMin.lost0, (uint32_t)65535);
     r.busErrors = (uint16_t)min(berrNow - n2kMin.berr0, (uint32_t)65535);
+    const uint32_t minMs = now - n2kMin.startMs;
+    if (running && r.busOffs == 0 && minMs >= 60000UL) n2kRxRateMilliHz = (uint32_t)((uint64_t)r.rxFrames * 1000000ULL / minMs);
     n2kBusLogSeq = n2kBusLogSeq + 1;
     __sync_synchronize();
     n2kBusLog[n2kBusLogHead] = r;
@@ -1503,7 +1616,8 @@ void n2kBusTick() {
   bool rxHeard = lastRxMs != 0 && (uint32_t)(now - lastRxMs) <= N2K_HEARD_MS;
   uint8_t v;
   // Also while the controller sits in bus-off / recovering: a bus held dominant never gives recovery its 128 idle sequences.
-  if ((lastBoMs != 0 && (uint32_t)(now - lastBoMs) < 60000UL) || bs.state == 2 || bs.state == 3) v = 5;
+  if ((lastBoMs != 0 && (uint32_t)(now - lastBoMs) < 60000UL) || bs.state == 2 || bs.state == 3
+      || bs.phase != tNMEA2000_esp32::PHASE_RUNNING) v = 5;
   else if ((n2kTxEnable == 1 || rvcTxEnable == 1) && tec >= 128 && rec < 96 && !rx10) v = 4;
   else if (rec >= 96 || (rx10 && berrPerMin > 10)) v = 3;
   else if (!rxHeard) v = 2;
@@ -1996,8 +2110,19 @@ void n2kApplyNodeConfig(bool live) {
   n2kNodeActive = want;
 }
 
+// SendMsg also returns true for frames the _xeng driver dropped because its controller was not running (bus-off,
+// recovery, hold-off); those show as a rise in txDroppedOff during the call and count as dropped, not sent.
+static bool n2kSendCounted(const tN2kMsg &m) {
+  const uint32_t off0 = tNMEA2000_esp32::BusStats.txDroppedOff;
+  const bool ok = NMEA2000.SendMsg(m) && tNMEA2000_esp32::BusStats.txDroppedOff == off0;
+  if (ok) n2kTxCount++;
+  else n2kTxDropCount++;
+  return ok;
+}
+
 // At most one PGN per pass (rotating scan). The _xeng driver never blocks: refused frames go to the library's
-// retry ring and drop (counted). Missing sources publish NA; the single-value 130312 is skipped instead.
+// retry ring, and frames sent while its controller is not running drop (both counted). Missing sources publish NA;
+// the single-value 130312 is skipped instead.
 void nmea2kTransmitTick() {
   static bool n2kCfgInfoSent = false, n2kCfgInfoArmed = false, n2kInstDescPending = false;
   static uint32_t n2kCfgInfoAtMs = 0;
@@ -2056,12 +2181,11 @@ void nmea2kTransmitTick() {
     } else if (millis() - n2kClaimReqAtMs >= 1000UL) {
       tN2kMsg claimReq;
       SetN2kPGN59904(claimReq, 0xFF, 60928UL);
-      if (NMEA2000.SendMsg(claimReq)) {
-        n2kTxCount++;
+      if (n2kSendCounted(claimReq)) {
         n2kClaimReqSent = true;
         return;
       }
-      n2kTxDropCount++;
+      n2kClaimReqAtMs = millis();  // refused or dropped: retry in 1 s, not on every pass
     }
   }
   if (n2kAddrPending != 255 && fieldCutSettled(2000)) {   // settled like the other field-off writers, not the raw cut flag
@@ -2072,8 +2196,7 @@ void nmea2kTransmitTick() {
   if (n2kTxEnable == 1 && n2kNodeActive && NMEA2000.GetN2kSource() <= 251) {
     tN2kMsg vregMsg;
     if (dvccVicTxCompose(vregMsg)) {
-      if (NMEA2000.SendMsg(vregMsg)) n2kTxCount++;
-      else n2kTxDropCount++;
+      n2kSendCounted(vregMsg);
       return;
     }
   }
@@ -2409,8 +2532,7 @@ void nmea2kTransmitTick() {
         break;
     }
     if (composed) {
-      if (NMEA2000.SendMsg(N2kMsg)) n2kTxCount++;
-      else n2kTxDropCount++;
+      n2kSendCounted(N2kMsg);
       rr = (uint8_t)((s + 1) % SLOT_N);
       break;  // one PGN per pass — the TX cost never stacks inside a control tick
     }
@@ -7345,6 +7467,29 @@ void saveNVSDataFull() {
     }
   }
 
+  // Bus-off record (§16.9): only after n2kBusTick changed it, from a PSRAM copy taken between its writes.
+  if (n2kBo && n2kBoSeq != prev_n2kBoSeq) {
+    N2kBusOffStore *cp = (N2kBusOffStore *)ps_malloc(sizeof(N2kBusOffStore));
+    if (cp) {
+      uint32_t q = 0;
+      bool got = false;
+      for (uint8_t tries = 0; tries < 4 && !got; tries++) {
+        q = n2kBoSeq;
+        if (q & 1) continue;
+        __sync_synchronize();
+        memcpy(cp, n2kBo, sizeof(N2kBusOffStore));
+        __sync_synchronize();
+        got = (n2kBoSeq == q);
+      }
+      if (got) {
+        nvs_set_blob(h, "n2kBoff", cp, sizeof(N2kBusOffStore));
+        prev_n2kBoSeq = q;
+        chg = true;
+      }
+      free(cp);
+    }
+  }
+
   // Soft clock anchor: lets a cold power-up seed a timebase before any live source (restoreSoftClock step 2).
   // No periodic commits: the field-off/shutdown cadence keeps flash wear low.
   if (timeIsSynced && timeBase > 0) {
@@ -7773,6 +7918,18 @@ void loadNVSData() {
     prev_baroHistoryHead = baroHistoryHead;
   }
   batteryWearLoadFrom(nvs_handle);
+
+  // Bus-off record (§16.9): once per boot, so the demo's exit reload cannot drop bus-offs recorded since.
+  static bool n2kBoLoaded = false;
+  if (!n2kBoLoaded && n2kBusOffStoreReady()) {
+    n2kBoLoaded = true;
+    size_t sz = sizeof(N2kBusOffStore);
+    if (nvs_get_blob(nvs_handle, "n2kBoff", n2kBo, &sz) != ESP_OK || sz != sizeof(N2kBusOffStore) || n2kBo->ver != N2K_BO_VER
+        || n2kBo->count > N2K_BO_N || n2kBo->head >= N2K_BO_N) {
+      memset(n2kBo, 0, sizeof(N2kBusOffStore));
+      n2kBo->ver = N2K_BO_VER;
+    }
+  }
 
   nvs_close(nvs_handle);
   //queueConsoleMessage("NVS: Persistent data loaded successfully");
