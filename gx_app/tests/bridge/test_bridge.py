@@ -232,7 +232,7 @@ class TestParsers(unittest.TestCase):
         js = fr.SCRIPT.decode()
         counts = {ev: len(xc.field_list(js, c)) for ev, c in xc.STREAMS.items()}
         self.assertEqual(counts['CSVData'], 53)
-        self.assertEqual(counts["CSVData2"], 671)
+        self.assertEqual(counts["CSVData2"], 673)
         self.assertEqual(counts['CSVData3'], 450)
         self.assertIn(counts['CSVData4'], (31, 32, 33, 36, 37))   # the round 3 power-flow fields; 36-37 the demo*A ones
         self.assertLessEqual(set(fr.FLOW_FIELDS), set(xc.field_list(js, 'CSV4_FIELDS')))

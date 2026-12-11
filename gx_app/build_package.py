@@ -114,6 +114,8 @@ def build_zip(path, version, build):
         with open(os.path.join(TREE, rel), 'rb') as f:
             blobs[rel] = f.read()
     blobs['BUILD'] = b'%d\n' % build
+    # the asked-for version in the app tree too, as in rc/: main() passes VERSION's own text; the tests build 0.3 from any tree
+    blobs['VERSION'] = (version + '\n').encode()
     listing = files_list(blobs)
     with zipfile.ZipFile(path, 'w') as z:
         z.writestr(entry('rc/', stat.S_IFDIR | 0o755, when), b'')
