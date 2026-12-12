@@ -631,7 +631,7 @@ class TestSettingsModel(unittest.TestCase):
         core = xc.Core.__new__(xc.Core)
         self.assertEqual(core._answer(409, b'Turn the alternator off before changing RPM scaling')[1],
                          'Turn the alternator off before changing the RPM scaling factor.')
-        self.assertEqual(core._answer(409, b'000088621AD9B4DC')[1], 'A different regulator answered at this address')
+        self.assertEqual(core._answer(409, b'0000563412D9B4DC')[1], 'A different regulator answered at this address')
         self.assertEqual(core._answer(403, b'Not available from a Victron GX'),
                          (False, 'Not available from a Victron GX'))
         self.assertEqual(core._answer(200, b'Rejected: out of range'), (False, 'Rejected: out of range'))

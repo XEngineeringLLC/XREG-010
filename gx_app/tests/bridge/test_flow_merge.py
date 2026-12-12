@@ -1330,11 +1330,11 @@ def wait_dev(serial='', since=0.0, n2k=None, key='alternator:7', product='Altern
 
 class TestAltSerialWait(unittest.TestCase):
     def test_unique_number_is_the_macs_device_bytes(self):
-        # the bench regulator: uid 000088621AD9B4DC = MAC DC:B4:D9:1A:62:88; device bytes 1A 62 88 -> 0x1A6288
-        self.assertEqual(xc.n2k_unique('000088621AD9B4DC'), 0x1A6288)
+        # a made-up regulator: uid 0000563412D9B4DC = MAC DC:B4:D9:12:34:56; device bytes 12 34 56 -> 0x123456
+        self.assertEqual(xc.n2k_unique('0000563412D9B4DC'), 0x123456)
         self.assertIsNone(xc.n2k_unique('not hex'))
         # a regulator still on older firmware claims the low 21 bits (vecan-dbus service ..._uc1684700)
-        self.assertEqual(xc.n2k_uniques(['000088621AD9B4DC']), {0x1A6288, 1684700})
+        self.assertEqual(xc.n2k_uniques(['0000563412D9B4DC']), {0x123456, 1684700})
         self.assertEqual(xc.n2k_uniques(['not hex']), set())
 
     def test_listed_after_the_wait(self):
@@ -1424,7 +1424,7 @@ class TestAltSerialWait(unittest.TestCase):
         self.assertEqual(r.snapshot()['devices'][0]['since'], 0.0)
         # the bench regulator pinned: its twin never listed, however long it waits
         now[0] = 600.0
-        devs = xc.gx_devices(r.snapshot(), None, '000088621AD9B4DC', ['000088621AD9B4DC'])
+        devs = xc.gx_devices(r.snapshot(), None, '0000563412D9B4DC', ['0000563412D9B4DC'])
         self.assertEqual([d['key'] for d in devs], ['alternator:1'])
 
 
